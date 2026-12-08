@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+//! End-to-end test of the four-phase pairing ladder, using the same shared
+//! crypto crate the Rust client uses.
+
+use std::sync::Arc;
+
+use apollo_host::http::{Query, Request};
+use apollo_host::identity::{cert_der, ServerIdentity};
+use apollo_host::pairing::{PairingState, TrustedCerts};
+use apollo_host::{Config, Host};
+
+use starfire_protocol::hex;
+use starfire_protocol::pairing::crypto::{
+    aes_ecb_decrypt, aes_ecb_encrypt, pin_key, random_bytes, sha256,
+};
+use starfire_protocol::pairing::ClientIdentity;
+
+#[test]
+fn full_pairing_ladder() {
+    let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+    let trusted = Arc::new(TrustedCerts::default());
+    let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+    let client = ClientIdentity::generate("test-client").unwrap();
+    let salt = random_bytes::<16>().unwrap();
+    let key = pin_key(&salt, "1234");
+
+    // Phase 1: getservercert
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("phrase", "getservercert");
+    q.insert("salt", &hex::encode_upper(&salt));
+    q.insert("clientcert", &hex::encode_upper(client.cert_pem.as_bytes()));
+    q.insert("devicename", "test-client");
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 200, "{:?}", reply);
+    assert_eq!(reply.fields.get("paired").map(String::as_str), Some("1"));
+    let server_cert = hex::decode(reply.fields.get("plaincert").unwrap()).unwrap();
+    assert!(server_cert.starts_with(b"-----BEGIN CERTIFICATE-----"));
+
+    // Phase 2: clientchallenge
+    let client_challenge = random_bytes::<16>().unwrap();
+    let encrypted = aes_ecb_encrypt(&key, &client_challenge);
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("clientchallenge", &hex::encode_upper(&encrypted));
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 200, "{:?}", reply);
+    let challenge_response = hex::decode(reply.fields.get("challengeresponse").unwrap()).unwrap();
+    let decrypted = aes_ecb_decrypt(&key, &challenge_response);
+    assert_eq!(decrypted.len(), 48);
+    let mut server_challenge = [0u8; 16];
+    server_challenge.copy_from_slice(&decrypted[32..48]);
+
+    // Phase 3: serverchallengeresp
+    let client_secret = random_bytes::<16>().unwrap();
+    let cert_signature = client.cert_signature().unwrap();
+    let mut data = server_challenge.to_vec();
+    data.extend_from_slice(&cert_signature);
+    data.extend_from_slice(&client_secret);
+    let hash = sha256(&[&data]);
+    let encrypted = aes_ecb_encrypt(&key, &hash);
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("serverchallengeresp", &hex::encode_upper(&encrypted));
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 200, "{:?}", reply);
+    let pairing_secret = hex::decode(reply.fields.get("pairingsecret").unwrap()).unwrap();
+    let server_secret = &pairing_secret[..16];
+
+    // The phase-2 hash commits to client challenge || server cert signature || server secret.
+    let mut data = client_challenge.to_vec();
+    data.extend_from_slice(&state.identity().cert_signature);
+    data.extend_from_slice(server_secret);
+    assert_eq!(sha256(&[&data]).as_slice(), &decrypted[..32]);
+
+    // Phase 4: clientpairingsecret
+    let signature = client.sign(&client_secret).unwrap();
+    let mut blob = client_secret.to_vec();
+    blob.extend_from_slice(&signature);
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("clientpairingsecret", &hex::encode_upper(&blob));
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 200, "{:?}", reply);
+    assert!(state.is_paired(&client.unique_id));
+    assert_eq!(trusted.len(), 1);
+    assert!(trusted.contains(&cert_der(client.cert_pem.as_bytes()).unwrap()));
+}
+
+#[test]
+fn rejects_wrong_pin() {
+    let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+    let trusted = Arc::new(TrustedCerts::default());
+    let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+    let client = ClientIdentity::generate("wrong-pin").unwrap();
+    let salt = random_bytes::<16>().unwrap();
+    let wrong_key = pin_key(&salt, "9999");
+
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("phrase", "getservercert");
+    q.insert("salt", &hex::encode_upper(&salt));
+    q.insert("clientcert", &hex::encode_upper(client.cert_pem.as_bytes()));
+    assert_eq!(state.handle(&q).status_code, 200);
+
+    let client_challenge = random_bytes::<16>().unwrap();
+    let encrypted = aes_ecb_encrypt(&wrong_key, &client_challenge);
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("clientchallenge", &hex::encode_upper(&encrypted));
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 200);
+
+    // The client cannot recover the server challenge, so its phase-3 hash is
+    // garbage; the host must reject it at phase 4.
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("serverchallengeresp", &hex::encode_upper(&[0u8; 32]));
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 200);
+
+    let secret = random_bytes::<16>().unwrap();
+    let signature = client.sign(&secret).unwrap();
+    let mut blob = secret.to_vec();
+    blob.extend_from_slice(&signature);
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("clientpairingsecret", &hex::encode_upper(&blob));
+    assert_eq!(state.handle(&q).status_code, 400);
+    assert!(!state.is_paired(&client.unique_id));
+}
+
+#[test]
+fn serverinfo_and_applist_route() {
+    let config = Config {
+        pin: "1234".to_string(),
+        ..Config::default()
+    };
+    let host = Host::new(config).unwrap();
+
+    let request = Request {
+        method: "GET".to_string(),
+        path: "/serverinfo".to_string(),
+        query: Query::default(),
+    };
+    let (status, body) = host.handle(&request);
+    assert_eq!(status, 200);
+    assert!(body.contains("<PairStatus>0</PairStatus>"));
+    assert!(body.contains("<VideoCodec>HEVC</VideoCodec>"));
+
+    let request = Request {
+        method: "GET".to_string(),
+        path: "/applist".to_string(),
+        query: Query::default(),
+    };
+    let (status, body) = host.handle(&request);
+    assert_eq!(status, 200);
+    assert!(body.contains("<AppTitle>Desktop</AppTitle>"));
+}

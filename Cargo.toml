@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/host", "apps/apollo-rs"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.95"
+
+[workspace.dependencies]
+starfire-protocol = "0.0.2"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rcgen = "0.13"
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+x509-parser = "0.16"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.10"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

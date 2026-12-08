@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Server side of the GameStream /pair ladder, ported from the documented
+//! protocol and Sunshine's observable behaviour (src/nvhttp.cpp):
+//!
+//! 1. getservercert       client cert + salt -> host cert
+//! 2. clientchallenge     AES(SHA256(salt||pin)[..16], challenge)
+//! 3. serverchallengeresp client commits to its secret
+//! 4. clientpairingsecret client reveals + signs the secret
+//!
+//! All crypto primitives come from starfire-protocol, the same crate the Rust
+//! client uses, so both ends share one definition of the wire bytes.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
+
+use starfire_protocol::hex;
+use starfire_protocol::pairing::crypto::{
+    aes_ecb_decrypt, aes_ecb_encrypt, pin_key, random_bytes, sha256,
+};
+
+use crate::http::Query;
+use crate::identity::{cert_der, cert_signature, verify_cert_signature, ServerIdentity};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    GetServerCert,
+    ClientChallenge,
+    ServerChallengeResp,
+    Paired,
+}
+
+struct Session {
+    client_cert: Vec<u8>,
+    key: [u8; 16],
+    server_secret: [u8; 16],
+    server_challenge: [u8; 16],
+    client_hash: Vec<u8>,
+    phase: Phase,
+}
+
+/// Client certs trusted after a completed pairing. Shared with the TLS layer,
+/// which accepts exactly these leaves for mTLS.
+#[derive(Debug, Default)]
+pub struct TrustedCerts {
+    certs: RwLock<Vec<Vec<u8>>>,
+}
+
+impl TrustedCerts {
+    pub fn add(&self, der: Vec<u8>) {
+        let mut certs = self.certs.write().unwrap_or_else(|e| e.into_inner());
+        if !certs.iter().any(|c| c == &der) {
+            certs.push(der);
+        }
+    }
+
+    pub fn contains(&self, der: &[u8]) -> bool {
+        self.certs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|c| c.as_slice() == der)
+    }
+
+    pub fn len(&self) -> usize {
+        self.certs.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PairReply {
+    pub status_code: u16,
+    pub status_message: Option<String>,
+    pub fields: BTreeMap<String, String>,
+}
+
+impl PairReply {
+    pub fn ok(fields: BTreeMap<String, String>) -> Self {
+        Self {
+            status_code: 200,
+            status_message: None,
+            fields,
+        }
+    }
+
+    pub fn fail(message: impl Into<String>) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert("paired".to_string(), "0".to_string());
+        Self {
+            status_code: 400,
+            status_message: Some(message.into()),
+            fields,
+        }
+    }
+
+    pub fn to_xml(&self) -> String {
+        let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root");
+        out.push_str(&format!(" status_code=\"{}\"", self.status_code));
+        if let Some(message) = &self.status_message {
+            out.push_str(&format!(" status_message=\"{}\"", xml_escape(message)));
+        }
+        out.push_str(">\n");
+        for (key, value) in &self.fields {
+            out.push_str(&format!("  <{key}>{}</{key}>\n", xml_escape(value)));
+        }
+        out.push_str("</root>\n");
+        out
+    }
+}
+
+pub struct PairingState {
+    identity: Arc<ServerIdentity>,
+    trusted: Arc<TrustedCerts>,
+    pin: String,
+    sessions: Mutex<HashMap<String, Session>>,
+    paired_ids: RwLock<HashSet<String>>,
+}
+
+impl PairingState {
+    pub fn new(pin: &str, identity: ServerIdentity, trusted: Arc<TrustedCerts>) -> Self {
+        Self {
+            identity: Arc::new(identity),
+            trusted,
+            pin: pin.to_string(),
+            sessions: Mutex::new(HashMap::new()),
+            paired_ids: RwLock::new(HashSet::new()),
+        }
+    }
+
+    pub fn identity(&self) -> &ServerIdentity {
+        &self.identity
+    }
+
+    pub fn trusted(&self) -> &TrustedCerts {
+        &self.trusted
+    }
+
+    pub fn is_paired(&self, unique_id: &str) -> bool {
+        self.paired_ids
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(unique_id)
+    }
+
+    pub fn paired_count(&self) -> usize {
+        self.paired_ids
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn handle(&self, query: &Query) -> PairReply {
+        let Some(unique_id) = query.get("uniqueid") else {
+            return PairReply::fail("Missing uniqueid parameter");
+        };
+        let unique_id = unique_id.to_string();
+
+        if let Some(phrase) = query.get("phrase") {
+            match phrase {
+                "getservercert" => return self.get_server_cert(&unique_id, query),
+                "pairchallenge" => {
+                    // Finalization over mTLS: the cert is already trusted.
+                    let mut fields = BTreeMap::new();
+                    fields.insert("paired".to_string(), "1".to_string());
+                    return PairReply::ok(fields);
+                }
+                _ => {}
+            }
+        }
+
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = sessions.get_mut(&unique_id) else {
+            return PairReply::fail("Invalid uniqueid");
+        };
+
+        let result = if let Some(challenge) = query.get("clientchallenge") {
+            self.client_challenge(session, challenge)
+        } else if let Some(response) = query.get("serverchallengeresp") {
+            self.server_challenge_response(session, response)
+        } else if let Some(secret) = query.get("clientpairingsecret") {
+            self.client_pairing_secret(session, secret)
+        } else {
+            Err("Invalid pairing request".to_string())
+        };
+
+        match result {
+            Ok(fields) => {
+                if session.phase == Phase::Paired {
+                    self.paired_ids
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(unique_id);
+                }
+                PairReply::ok(fields)
+            }
+            Err(message) => {
+                sessions.remove(&unique_id);
+                PairReply::fail(message)
+            }
+        }
+    }
+
+    fn get_server_cert(&self, unique_id: &str, query: &Query) -> PairReply {
+        let salt_bytes = match query.get("salt").map(hex::decode) {
+            Some(Ok(bytes)) if bytes.len() == 16 => bytes,
+            _ => return PairReply::fail("Salt too short"),
+        };
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&salt_bytes);
+
+        let client_cert = match query.get("clientcert").map(hex::decode) {
+            Some(Ok(bytes)) if !bytes.is_empty() => bytes,
+            _ => return PairReply::fail("Invalid client certificate"),
+        };
+
+        let key = pin_key(&salt, &self.pin);
+        let server_secret = match random_bytes::<16>() {
+            Ok(bytes) => bytes,
+            Err(e) => return PairReply::fail(format!("RNG: {e}")),
+        };
+        let server_challenge = match random_bytes::<16>() {
+            Ok(bytes) => bytes,
+            Err(e) => return PairReply::fail(format!("RNG: {e}")),
+        };
+
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                unique_id.to_string(),
+                Session {
+                    client_cert,
+                    key,
+                    server_secret,
+                    server_challenge,
+                    client_hash: Vec::new(),
+                    phase: Phase::GetServerCert,
+                },
+            );
+
+        let mut fields = BTreeMap::new();
+        fields.insert("paired".to_string(), "1".to_string());
+        fields.insert(
+            "plaincert".to_string(),
+            hex::encode_upper(self.identity.cert_pem.as_bytes()),
+        );
+        PairReply::ok(fields)
+    }
+
+    fn client_challenge(
+        &self,
+        session: &mut Session,
+        challenge_hex: &str,
+    ) -> Result<BTreeMap<String, String>, String> {
+        if session.phase != Phase::GetServerCert {
+            return Err("Out of order call to clientchallenge".to_string());
+        }
+        let challenge = hex::decode(challenge_hex).map_err(|e| e.to_string())?;
+        let decrypted = aes_ecb_decrypt(&session.key, &challenge);
+
+        let mut data = decrypted;
+        data.extend_from_slice(&self.identity.cert_signature);
+        data.extend_from_slice(&session.server_secret);
+        let hash = sha256(&[&data]);
+
+        let mut plaintext = hash.to_vec();
+        plaintext.extend_from_slice(&session.server_challenge);
+        let encrypted = aes_ecb_encrypt(&session.key, &plaintext);
+
+        session.phase = Phase::ClientChallenge;
+
+        let mut fields = BTreeMap::new();
+        fields.insert("paired".to_string(), "1".to_string());
+        fields.insert(
+            "challengeresponse".to_string(),
+            hex::encode_upper(&encrypted),
+        );
+        Ok(fields)
+    }
+
+    fn server_challenge_response(
+        &self,
+        session: &mut Session,
+        response_hex: &str,
+    ) -> Result<BTreeMap<String, String>, String> {
+        if session.phase != Phase::ClientChallenge {
+            return Err("Out of order call to serverchallengeresp".to_string());
+        }
+        let response = hex::decode(response_hex).map_err(|e| e.to_string())?;
+        session.client_hash = aes_ecb_decrypt(&session.key, &response);
+
+        let signature = self
+            .identity
+            .sign(&session.server_secret)
+            .map_err(|e| e.to_string())?;
+        let mut pairing_secret = session.server_secret.to_vec();
+        pairing_secret.extend_from_slice(&signature);
+
+        session.phase = Phase::ServerChallengeResp;
+
+        let mut fields = BTreeMap::new();
+        fields.insert("paired".to_string(), "1".to_string());
+        fields.insert(
+            "pairingsecret".to_string(),
+            hex::encode_upper(&pairing_secret),
+        );
+        Ok(fields)
+    }
+
+    fn client_pairing_secret(
+        &self,
+        session: &mut Session,
+        secret_hex: &str,
+    ) -> Result<BTreeMap<String, String>, String> {
+        if session.phase != Phase::ServerChallengeResp {
+            return Err("Out of order call to clientpairingsecret".to_string());
+        }
+        let blob = hex::decode(secret_hex).map_err(|e| e.to_string())?;
+        if blob.len() <= 16 {
+            return Err("Client pairing secret too short".to_string());
+        }
+        let (secret, signature) = blob.split_at(16);
+
+        let client_signature = cert_signature(&session.client_cert).map_err(|e| e.to_string())?;
+
+        let mut data = session.server_challenge.to_vec();
+        data.extend_from_slice(&client_signature);
+        data.extend_from_slice(secret);
+        let hash = sha256(&[&data]);
+
+        if hash.as_slice() != session.client_hash.as_slice() {
+            return Err("Challenge hash mismatch".to_string());
+        }
+        verify_cert_signature(&session.client_cert, secret, signature)
+            .map_err(|e| e.to_string())?;
+
+        let der = cert_der(&session.client_cert).map_err(|e| e.to_string())?;
+        self.trusted.add(der);
+        session.phase = Phase::Paired;
+
+        let mut fields = BTreeMap::new();
+        fields.insert("paired".to_string(), "1".to_string());
+        Ok(fields)
+    }
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
