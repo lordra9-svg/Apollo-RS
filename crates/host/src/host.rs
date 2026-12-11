@@ -157,7 +157,7 @@ fn handle_http(mut stream: TcpStream, state: &Host) -> io::Result<()> {
 fn handle_https(stream: TcpStream, config: Arc<ServerConfig>, state: &Host) -> io::Result<()> {
     let peer = stream.peer_addr().ok();
     let connection = rustls::ServerConnection::new(config)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
     let mut tls = rustls::StreamOwned::new(connection, stream);
     let Some(mut request) = http::read_request(&mut tls)? else {
         return Ok(());
