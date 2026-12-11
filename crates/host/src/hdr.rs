@@ -42,18 +42,36 @@ pub fn select(requested: Requested, dynamic_setting: bool) -> Selection {
     match requested {
         Requested::Auto => {
             if dynamic_setting {
-                Selection { backend: Backend::Hdr10Plus, dynamic: true }
+                Selection {
+                    backend: Backend::Hdr10Plus,
+                    dynamic: true,
+                }
             } else {
-                Selection { backend: Backend::StaticHdr10, dynamic: false }
+                Selection {
+                    backend: Backend::StaticHdr10,
+                    dynamic: false,
+                }
             }
         }
-        Requested::StaticHdr10 => Selection { backend: Backend::StaticHdr10, dynamic: false },
-        Requested::Hdr10Plus => Selection { backend: Backend::Hdr10Plus, dynamic: true },
+        Requested::StaticHdr10 => Selection {
+            backend: Backend::StaticHdr10,
+            dynamic: false,
+        },
+        Requested::Hdr10Plus => Selection {
+            backend: Backend::Hdr10Plus,
+            dynamic: true,
+        },
         Requested::NvidiaRtx => {
             if nvidia_rtx_available() {
-                Selection { backend: Backend::NvidiaRtx, dynamic: false }
+                Selection {
+                    backend: Backend::NvidiaRtx,
+                    dynamic: false,
+                }
             } else {
-                Selection { backend: Backend::StaticHdr10, dynamic: false }
+                Selection {
+                    backend: Backend::StaticHdr10,
+                    dynamic: false,
+                }
             }
         }
     }

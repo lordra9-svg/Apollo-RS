@@ -53,7 +53,10 @@ impl Host {
                     .get("uniqueid")
                     .map(|id| self.pairing.is_paired(id))
                     .unwrap_or(false);
-                (200, serverinfo::render(&self.config, paired, request.peer.map(|p| p.ip())))
+                (
+                    200,
+                    serverinfo::render(&self.config, paired, request.peer.map(|p| p.ip())),
+                )
             }
             "/pair" => {
                 let reply = self.pairing.handle(&request.query);
@@ -156,8 +159,8 @@ fn handle_http(mut stream: TcpStream, state: &Host) -> io::Result<()> {
 
 fn handle_https(stream: TcpStream, config: Arc<ServerConfig>, state: &Host) -> io::Result<()> {
     let peer = stream.peer_addr().ok();
-    let connection = rustls::ServerConnection::new(config)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let connection =
+        rustls::ServerConnection::new(config).map_err(|e| io::Error::other(e.to_string()))?;
     let mut tls = rustls::StreamOwned::new(connection, stream);
     let Some(mut request) = http::read_request(&mut tls)? else {
         return Ok(());

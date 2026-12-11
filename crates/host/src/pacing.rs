@@ -33,7 +33,14 @@ pub struct Dedupe {
 impl Dedupe {
     pub const MAX_HOLD: Duration = Duration::from_millis(50);
 
-    pub fn observe(&mut self, fb: u32, cursor_fb: u32, cursor_x: i32, cursor_y: i32, now: Duration) -> Decision {
+    pub fn observe(
+        &mut self,
+        fb: u32,
+        cursor_fb: u32,
+        cursor_x: i32,
+        cursor_y: i32,
+        now: Duration,
+    ) -> Decision {
         let changed = match self.last_change {
             None => true,
             Some(_) => {
@@ -85,11 +92,26 @@ mod tests {
         let mut dedupe = Dedupe::default();
         let t0 = Duration::ZERO;
         assert_eq!(dedupe.observe(1, 0, 0, 0, t0), Decision::Capture);
-        assert_eq!(dedupe.observe(1, 0, 0, 0, t0 + Duration::from_millis(10)), Decision::Hold);
-        assert_eq!(dedupe.observe(1, 0, 0, 0, t0 + Duration::from_millis(49)), Decision::Hold);
-        assert_eq!(dedupe.observe(1, 0, 0, 0, t0 + Duration::from_millis(50)), Decision::Capture);
-        assert_eq!(dedupe.observe(2, 0, 0, 0, t0 + Duration::from_millis(51)), Decision::Capture);
-        assert_eq!(dedupe.observe(2, 1, 5, 5, t0 + Duration::from_millis(52)), Decision::Capture);
+        assert_eq!(
+            dedupe.observe(1, 0, 0, 0, t0 + Duration::from_millis(10)),
+            Decision::Hold
+        );
+        assert_eq!(
+            dedupe.observe(1, 0, 0, 0, t0 + Duration::from_millis(49)),
+            Decision::Hold
+        );
+        assert_eq!(
+            dedupe.observe(1, 0, 0, 0, t0 + Duration::from_millis(50)),
+            Decision::Capture
+        );
+        assert_eq!(
+            dedupe.observe(2, 0, 0, 0, t0 + Duration::from_millis(51)),
+            Decision::Capture
+        );
+        assert_eq!(
+            dedupe.observe(2, 1, 5, 5, t0 + Duration::from_millis(52)),
+            Decision::Capture
+        );
         assert_eq!(dedupe.captures(), 4);
     }
 
