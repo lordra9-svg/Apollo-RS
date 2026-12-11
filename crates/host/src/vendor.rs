@@ -119,18 +119,19 @@ fn linux_gpu_info() -> GpuInfo {
 pub fn encoder_candidates(vendor: GpuVendor) -> Vec<&'static str> {
     #[cfg(target_os = "windows")]
     {
+        // Hybrid systems: preferred first, every hardware encoder still offered.
         match vendor {
-            GpuVendor::Nvidia => vec!["nvenc", "software"],
-            GpuVendor::Amd => vec!["amdvce", "software"],
-            GpuVendor::Intel => vec!["quicksync", "software"],
+            GpuVendor::Nvidia => vec!["nvenc", "amdvce", "quicksync", "software"],
+            GpuVendor::Amd => vec!["amdvce", "nvenc", "quicksync", "software"],
+            GpuVendor::Intel => vec!["quicksync", "nvenc", "amdvce", "software"],
             _ => vec!["nvenc", "amdvce", "quicksync", "software"],
         }
     }
     #[cfg(target_os = "linux")]
     {
         match vendor {
-            GpuVendor::Nvidia => vec!["nvenc", "software"],
-            GpuVendor::Amd | GpuVendor::Intel => vec!["vaapi", "software"],
+            GpuVendor::Nvidia => vec!["nvenc", "vaapi", "software"],
+            GpuVendor::Amd | GpuVendor::Intel => vec!["vaapi", "nvenc", "software"],
             _ => vec!["nvenc", "vaapi", "software"],
         }
     }
@@ -154,7 +155,7 @@ pub fn capture_candidates(vendor: GpuVendor) -> Vec<&'static str> {
     {
         match vendor {
             GpuVendor::Nvidia => vec!["nvfbc", "kms", "wlr", "x11"],
-            GpuVendor::Amd | GpuVendor::Intel => vec!["kms", "wlr", "x11"],
+            GpuVendor::Amd | GpuVendor::Intel => vec!["kms", "nvfbc", "wlr", "x11"],
             _ => vec!["nvfbc", "kms", "wlr", "x11"],
         }
     }
@@ -184,7 +185,14 @@ mod tests {
 
     #[test]
     fn native_encoder_is_first() {
-        assert_eq!(encoder_candidates(GpuVendor::Nvidia)[0], "nvenc");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(encoder_candidates(GpuVendor::Nvidia)[0], "videotoolbox");
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            assert_eq!(encoder_candidates(GpuVendor::Nvidia)[0], "nvenc");
+        }
         #[cfg(target_os = "linux")]
         {
             assert_eq!(encoder_candidates(GpuVendor::Amd)[0], "vaapi");
@@ -201,6 +209,30 @@ mod tests {
     fn software_is_always_a_fallback() {
         for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Unknown] {
             assert!(encoder_candidates(vendor).contains(&"software"));
+        }
+    }
+
+    #[test]
+    fn hybrid_keeps_every_candidate() {
+        #[cfg(target_os = "linux")]
+        {
+            for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Intel] {
+                let encoders = encoder_candidates(vendor);
+                assert!(encoders.contains(&"nvenc") && encoders.contains(&"vaapi"), "{vendor:?}");
+                assert_eq!(*encoders.last().unwrap(), "software");
+                let capture = capture_candidates(vendor);
+                assert!(capture.contains(&"nvfbc") && capture.contains(&"kms"), "{vendor:?}");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Intel] {
+                let encoders = encoder_candidates(vendor);
+                for name in ["nvenc", "amdvce", "quicksync"] {
+                    assert!(encoders.contains(&name), "{vendor:?} is missing {name}");
+                }
+                assert_eq!(*encoders.last().unwrap(), "software");
+            }
         }
     }
 

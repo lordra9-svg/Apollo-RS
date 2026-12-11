@@ -54,9 +54,13 @@ pub fn advertised_local_ip(config: &Config, peer: Option<IpAddr>) -> String {
         Some(IpAddr::V4(v4)) if is_shared_address_space(v4) => "127.0.0.1".to_string(),
         Some(IpAddr::V6(v6)) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                if is_shared_address_space(v4) {
-                    return "127.0.0.1".to_string();
-                }
+                // A mapped address is an IPv4 client on a dual-stack listener: apply the
+                // IPv4 rule instead of treating every mapped LAN peer as remote.
+                return if is_shared_address_space(v4) {
+                    "127.0.0.1".to_string()
+                } else {
+                    config.local_ip.clone()
+                };
             }
             if !v6.is_loopback() {
                 "127.0.0.1".to_string()
@@ -117,6 +121,21 @@ mod tests {
         config.local_ip = "192.168.1.10".to_string();
         let peer = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)));
         assert_eq!(advertised_local_ip(&config, peer), "192.168.1.10");
+    }
+
+    #[test]
+    fn mapped_lan_peer_uses_configured_address() {
+        let mut config = config();
+        config.local_ip = "192.168.1.10".to_string();
+        let peer = Some("::ffff:192.168.1.20".parse().unwrap());
+        assert_eq!(advertised_local_ip(&config, peer), "192.168.1.10");
+    }
+
+    #[test]
+    fn mapped_cgnat_peer_uses_loopback() {
+        let config = config();
+        let peer = Some("::ffff:100.64.1.2".parse().unwrap());
+        assert_eq!(advertised_local_ip(&config, peer), "127.0.0.1");
     }
 
     #[test]
