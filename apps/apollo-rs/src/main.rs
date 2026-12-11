@@ -43,6 +43,21 @@ fn main() {
                 i += 1;
                 config.rtsp_port = parse_port(&args, i, config.rtsp_port);
             }
+            "--max-video-packet" => {
+                i += 1;
+                config.max_video_packet = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(config.max_video_packet);
+            }
+            "--video-send-buffer-kb" => {
+                i += 1;
+                config.video_send_buffer_kb = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(config.video_send_buffer_kb);
+            }
+            "--vrr-low-latency" => {
+                config.vrr_low_latency = true;
+            }
+            "--hdr-dynamic-backend" => {
+                i += 1;
+                config.hdr_dynamic_backend = args.get(i).cloned().unwrap_or_else(|| config.hdr_dynamic_backend.clone());
+            }
             "--help" | "-h" => {
                 help();
                 return;
@@ -55,6 +70,9 @@ fn main() {
         }
         i += 1;
     }
+
+    let gpu = apollo_host::vendor::gpu_info();
+    println!("{}", apollo_host::vendor::format_matrix(&gpu));
 
     let host = match Host::new(config) {
         Ok(host) => host,
@@ -104,6 +122,14 @@ usage: apollo-rs [options]\n\
   --local-ip <addr>    address advertised in serverinfo/RTSP\n\
   --http-port <port>   default 47989\n\
   --https-port <port>  default 47984\n\
-  --rtsp-port <port>   default 48010"
+  --rtsp-port <port>   default 48010
+\
+  --max-video-packet <bytes>   jumbo video packet offer (0 = off)
+\
+  --video-send-buffer-kb <kib> video socket SO_SNDBUF (default 1024)
+\
+  --vrr-low-latency    1 ms present-paced polling + dedupe
+\
+  --hdr-dynamic-backend <auto|static|hdr10plus|nvidia_rtx>"
     );
 }

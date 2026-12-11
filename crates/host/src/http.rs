@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 
 #[derive(Debug, Clone, Default)]
 pub struct Query {
@@ -38,6 +39,8 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub query: Query,
+    /// Peer address, when known; used for the CGNAT/IPv6 LocalIP rule.
+    pub peer: Option<SocketAddr>,
 }
 
 pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Option<Request>> {
@@ -73,6 +76,7 @@ pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Option<Request>> {
         method,
         path,
         query,
+        peer: None,
     }))
 }
 

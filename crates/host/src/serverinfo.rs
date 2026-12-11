@@ -4,8 +4,17 @@
 //! (docs/protocol/03-serverinfo-and-negotiation.md).
 
 use crate::config::Config;
+use std::net::{IpAddr, Ipv4Addr};
 
-pub fn render(config: &Config, paired: bool) -> String {
+pub fn render(config: &Config, paired: bool, peer: Option<IpAddr>) -> String {
+    let local_ip = advertised_local_ip(config, peer);
+    let max_packet = (config.max_video_packet.min(8192)) & !0xF;
+    let max_video_packet = if max_packet > 1400 {
+        format!("  <MaxVideoPacket>{max_packet}</MaxVideoPacket>\n")
+    } else {
+        String::new()
+    };
+
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 <root status_code=\"200\">\n\
@@ -19,6 +28,7 @@ pub fn render(config: &Config, paired: bool) -> String {
   <mac>00:00:00:00:00:00</mac>\n\
   <LocalIP>{local_ip}</LocalIP>\n\
   <ServerCodecModeSupport>1573633</ServerCodecModeSupport>\n\
+{max_video_packet}\
   <PairStatus>{pair_status}</PairStatus>\n\
   <currentgame>0</currentgame>\n\
   <state>IDLE</state>\n\
@@ -30,9 +40,37 @@ pub fn render(config: &Config, paired: bool) -> String {
         unique_id = escape(&config.server_unique_id),
         https_port = config.https_port,
         http_port = config.http_port,
-        local_ip = escape(&config.local_ip),
+        local_ip = escape(&local_ip),
+        max_video_packet = max_video_packet,
         pair_status = if paired { 1 } else { 0 },
     )
+}
+
+/// A CGNAT/Tailscale (100.64.0.0/10) or non-loopback IPv6 peer identifies the
+/// path to the host, not its home LAN; report 127.0.0.1 so clients keep their
+/// stored LAN address.
+pub fn advertised_local_ip(config: &Config, peer: Option<IpAddr>) -> String {
+    match peer {
+        Some(IpAddr::V4(v4)) if is_shared_address_space(v4) => "127.0.0.1".to_string(),
+        Some(IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                if is_shared_address_space(v4) {
+                    return "127.0.0.1".to_string();
+                }
+            }
+            if !v6.is_loopback() {
+                "127.0.0.1".to_string()
+            } else {
+                config.local_ip.clone()
+            }
+        }
+        _ => config.local_ip.clone(),
+    }
+}
+
+fn is_shared_address_space(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
 }
 
 fn escape(input: &str) -> String {
@@ -41,4 +79,50 @@ fn escape(input: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Config {
+        Config::default()
+    }
+
+    #[test]
+    fn advertises_jumbo_max_video_packet() {
+        let mut config = config();
+        config.max_video_packet = 8192;
+        let xml = render(&config, false, None);
+        assert!(xml.contains("<MaxVideoPacket>8192</MaxVideoPacket>"));
+    }
+
+    #[test]
+    fn stock_packet_omits_max_video_packet() {
+        let mut config = config();
+        config.max_video_packet = 1400;
+        assert!(!render(&config, false, None).contains("MaxVideoPacket"));
+    }
+
+    #[test]
+    fn cgnat_peer_uses_loopback() {
+        let config = config();
+        let peer = Some(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2)));
+        assert_eq!(advertised_local_ip(&config, peer), "127.0.0.1");
+    }
+
+    #[test]
+    fn lan_peer_uses_configured_address() {
+        let mut config = config();
+        config.local_ip = "192.168.1.10".to_string();
+        let peer = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)));
+        assert_eq!(advertised_local_ip(&config, peer), "192.168.1.10");
+    }
+
+    #[test]
+    fn ipv6_peer_uses_loopback() {
+        let config = config();
+        let peer = Some("2001:db8::1".parse().unwrap());
+        assert_eq!(advertised_local_ip(&config, peer), "127.0.0.1");
+    }
 }

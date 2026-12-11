@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Active-GPU detection and the vendor/backend candidate matrix.
+//!
+//! Order only: every candidate remains available, so hybrid systems and an
+//! explicit encoder choice still work.
+
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Apple,
+    Unknown,
+}
+
+impl GpuVendor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nvidia => "nvidia",
+            Self::Amd => "amd",
+            Self::Intel => "intel",
+            Self::Apple => "apple",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuInfo {
+    pub vendor: GpuVendor,
+    pub name: String,
+    pub driver: String,
+}
+
+pub fn gpu_info() -> GpuInfo {
+    #[cfg(target_os = "linux")]
+    {
+        linux_gpu_info()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        GpuInfo { vendor: GpuVendor::Apple, name: "Apple GPU".to_string(), driver: String::new() }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        // DXGI VendorId detection belongs here; unknown keeps all candidates.
+        GpuInfo { vendor: GpuVendor::Unknown, name: "unknown GPU".to_string(), driver: String::new() }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_gpu_info() -> GpuInfo {
+    use std::fs;
+    let mut first: Option<GpuInfo> = None;
+    for card in 0..16 {
+        let base = format!("/sys/class/drm/card{card}");
+        let vendor_hex = match fs::read_to_string(format!("{base}/device/vendor")) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let vendor_id = u32::from_str_radix(vendor_hex.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+        let vendor = match vendor_id {
+            0x10DE => GpuVendor::Nvidia,
+            0x1002 => GpuVendor::Amd,
+            0x8086 => GpuVendor::Intel,
+            0x106B => GpuVendor::Apple,
+            _ => GpuVendor::Unknown,
+        };
+        let mut driver = String::new();
+        let mut pci_id = String::new();
+        if let Ok(uevent) = fs::read_to_string(format!("{base}/device/uevent")) {
+            for line in uevent.lines() {
+                if let Some(v) = line.strip_prefix("DRIVER=") {
+                    driver = v.to_string();
+                } else if let Some(v) = line.strip_prefix("PCI_ID=") {
+                    pci_id = v.to_string();
+                }
+            }
+        }
+        let mut name = fs::read_to_string(format!("{base}/device/product_name"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            name = format!("{} GPU", vendor.as_str());
+            if !pci_id.is_empty() {
+                name.push(' ');
+                name.push_str(&pci_id);
+            }
+        }
+        let info = GpuInfo { vendor, name, driver };
+        let connected = fs::read_dir("/sys/class/drm")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                name.starts_with(&format!("card{card}-"))
+                    && fs::read_to_string(entry.path().join("status"))
+                        .map(|s| s.trim() == "connected")
+                        .unwrap_or(false)
+            });
+        if connected {
+            return info;
+        }
+        if first.is_none() {
+            first = Some(info);
+        }
+    }
+    first.unwrap_or_else(|| GpuInfo {
+        vendor: GpuVendor::Unknown,
+        name: "unknown GPU".to_string(),
+        driver: String::new(),
+    })
+}
+
+pub fn encoder_candidates(vendor: GpuVendor) -> Vec<&'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        match vendor {
+            GpuVendor::Nvidia => vec!["nvenc", "software"],
+            GpuVendor::Amd => vec!["amdvce", "software"],
+            GpuVendor::Intel => vec!["quicksync", "software"],
+            _ => vec!["nvenc", "amdvce", "quicksync", "software"],
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match vendor {
+            GpuVendor::Nvidia => vec!["nvenc", "software"],
+            GpuVendor::Amd | GpuVendor::Intel => vec!["vaapi", "software"],
+            _ => vec!["nvenc", "vaapi", "software"],
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec!["videotoolbox", "software"]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        vec!["software"]
+    }
+}
+
+pub fn capture_candidates(vendor: GpuVendor) -> Vec<&'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = vendor;
+        vec!["ddx", "wgc"]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match vendor {
+            GpuVendor::Nvidia => vec!["nvfbc", "kms", "wlr", "x11"],
+            GpuVendor::Amd | GpuVendor::Intel => vec!["kms", "wlr", "x11"],
+            _ => vec!["nvfbc", "kms", "wlr", "x11"],
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = vendor;
+        vec!["avfoundation"]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = vendor;
+        vec![]
+    }
+}
+
+pub fn format_matrix(info: &GpuInfo) -> String {
+    let mut out = String::new();
+    let _ = write!(out, "GPU: {} ({}, driver {})", info.name, info.vendor.as_str(), info.driver);
+    let _ = write!(out, "\n  encoder candidates: {}", encoder_candidates(info.vendor).join(", "));
+    let _ = write!(out, "\n  capture candidates: {}", capture_candidates(info.vendor).join(", "));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_encoder_is_first() {
+        assert_eq!(encoder_candidates(GpuVendor::Nvidia)[0], "nvenc");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(encoder_candidates(GpuVendor::Amd)[0], "vaapi");
+            assert_eq!(encoder_candidates(GpuVendor::Intel)[0], "vaapi");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(encoder_candidates(GpuVendor::Amd)[0], "amdvce");
+            assert_eq!(encoder_candidates(GpuVendor::Intel)[0], "quicksync");
+        }
+    }
+
+    #[test]
+    fn software_is_always_a_fallback() {
+        for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Unknown] {
+            assert!(encoder_candidates(vendor).contains(&"software"));
+        }
+    }
+
+    #[test]
+    fn capture_candidates_are_vendor_specific() {
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(capture_candidates(GpuVendor::Nvidia)[0], "nvfbc");
+            assert_eq!(capture_candidates(GpuVendor::Amd)[0], "kms");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(capture_candidates(GpuVendor::Unknown)[0], "ddx");
+        }
+    }
+}
