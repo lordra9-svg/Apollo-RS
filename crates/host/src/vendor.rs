@@ -41,12 +41,20 @@ pub fn gpu_info() -> GpuInfo {
     }
     #[cfg(target_os = "macos")]
     {
-        GpuInfo { vendor: GpuVendor::Apple, name: "Apple GPU".to_string(), driver: String::new() }
+        GpuInfo {
+            vendor: GpuVendor::Apple,
+            name: "Apple GPU".to_string(),
+            driver: String::new(),
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         // DXGI VendorId detection belongs here; unknown keeps all candidates.
-        GpuInfo { vendor: GpuVendor::Unknown, name: "unknown GPU".to_string(), driver: String::new() }
+        GpuInfo {
+            vendor: GpuVendor::Unknown,
+            name: "unknown GPU".to_string(),
+            driver: String::new(),
+        }
     }
 }
 
@@ -60,7 +68,8 @@ fn linux_gpu_info() -> GpuInfo {
             Ok(v) => v,
             Err(_) => continue,
         };
-        let vendor_id = u32::from_str_radix(vendor_hex.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+        let vendor_id =
+            u32::from_str_radix(vendor_hex.trim().trim_start_matches("0x"), 16).unwrap_or(0);
         let vendor = match vendor_id {
             0x10DE => GpuVendor::Nvidia,
             0x1002 => GpuVendor::Amd,
@@ -89,7 +98,11 @@ fn linux_gpu_info() -> GpuInfo {
                 name.push_str(&pci_id);
             }
         }
-        let info = GpuInfo { vendor, name, driver };
+        let info = GpuInfo {
+            vendor,
+            name,
+            driver,
+        };
         let connected = fs::read_dir("/sys/class/drm")
             .ok()
             .into_iter()
@@ -173,9 +186,23 @@ pub fn capture_candidates(vendor: GpuVendor) -> Vec<&'static str> {
 
 pub fn format_matrix(info: &GpuInfo) -> String {
     let mut out = String::new();
-    let _ = write!(out, "GPU: {} ({}, driver {})", info.name, info.vendor.as_str(), info.driver);
-    let _ = write!(out, "\n  encoder candidates: {}", encoder_candidates(info.vendor).join(", "));
-    let _ = write!(out, "\n  capture candidates: {}", capture_candidates(info.vendor).join(", "));
+    let _ = write!(
+        out,
+        "GPU: {} ({}, driver {})",
+        info.name,
+        info.vendor.as_str(),
+        info.driver
+    );
+    let _ = write!(
+        out,
+        "\n  encoder candidates: {}",
+        encoder_candidates(info.vendor).join(", ")
+    );
+    let _ = write!(
+        out,
+        "\n  capture candidates: {}",
+        capture_candidates(info.vendor).join(", ")
+    );
     out
 }
 
@@ -207,7 +234,12 @@ mod tests {
 
     #[test]
     fn software_is_always_a_fallback() {
-        for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Unknown] {
+        for vendor in [
+            GpuVendor::Nvidia,
+            GpuVendor::Amd,
+            GpuVendor::Intel,
+            GpuVendor::Unknown,
+        ] {
             assert!(encoder_candidates(vendor).contains(&"software"));
         }
     }
@@ -218,10 +250,16 @@ mod tests {
         {
             for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Intel] {
                 let encoders = encoder_candidates(vendor);
-                assert!(encoders.contains(&"nvenc") && encoders.contains(&"vaapi"), "{vendor:?}");
+                assert!(
+                    encoders.contains(&"nvenc") && encoders.contains(&"vaapi"),
+                    "{vendor:?}"
+                );
                 assert_eq!(encoders.last(), Some(&"software"));
                 let capture = capture_candidates(vendor);
-                assert!(capture.contains(&"nvfbc") && capture.contains(&"kms"), "{vendor:?}");
+                assert!(
+                    capture.contains(&"nvfbc") && capture.contains(&"kms"),
+                    "{vendor:?}"
+                );
             }
         }
         #[cfg(target_os = "windows")]

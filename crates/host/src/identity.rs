@@ -116,7 +116,7 @@ pub fn verify_cert_signature(
             use rsa::pkcs1v15::Signature as RsaSignature;
             use rsa::signature::Verifier as _;
 
-            let key = rsa::RsaPublicKey::from_pkcs1_der(spki)
+            let key = rsa::PublicKey::from_pkcs1_der(spki)
                 .map_err(|e| IdentityError::Verify(e.to_string()))?;
             let vk = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(key);
             let sig = RsaSignature::try_from(sig_der)
