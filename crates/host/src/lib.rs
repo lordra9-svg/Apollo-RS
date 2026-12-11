@@ -9,12 +9,15 @@ pub mod applist;
 pub mod capture;
 pub mod config;
 pub mod encode;
+pub mod hdr;
 pub mod host;
 pub mod http;
 pub mod identity;
+pub mod pacing;
 pub mod pairing;
 pub mod serverinfo;
 pub mod tls;
+pub mod vendor;
 
 pub use config::Config;
 pub use host::Host;

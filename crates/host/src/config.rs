@@ -22,6 +22,14 @@ pub struct Config {
     pub gfe_version: String,
     /// Stable host identity (hex). Random per process unless persisted.
     pub server_unique_id: String,
+    /// Largest video packet offered to clients; 0 = stock 1400-byte limit.
+    pub max_video_packet: u16,
+    /// Video socket SO_SNDBUF, in KiB.
+    pub video_send_buffer_kb: u32,
+    /// Poll capture at 1 ms and dedupe unchanged frames.
+    pub vrr_low_latency: bool,
+    /// auto | static | hdr10plus | nvidia_rtx.
+    pub hdr_dynamic_backend: String,
 }
 
 impl Default for Config {
@@ -37,6 +45,10 @@ impl Default for Config {
             app_version: "0.1.0".to_string(),
             gfe_version: "3.23.0.74".to_string(),
             server_unique_id: hex::encode_upper(&random_bytes::<16>().unwrap_or([0u8; 16])),
+            max_video_packet: 0,
+            video_send_buffer_kb: 1024,
+            vrr_low_latency: false,
+            hdr_dynamic_backend: "auto".to_string(),
         }
     }
 }
@@ -48,6 +60,12 @@ impl Config {
         }
         if self.http_port == self.https_port {
             return Err("http and https ports must differ".to_string());
+        }
+        if self.max_video_packet > 8192 {
+            return Err("max_video_packet must be at most 8192".to_string());
+        }
+        if !(256..=65536).contains(&self.video_send_buffer_kb) {
+            return Err("video_send_buffer_kb must be 256..=65536".to_string());
         }
         Ok(())
     }
