@@ -17,31 +17,46 @@ fn main() {
         match args[i].as_str() {
             "--name" => {
                 i += 1;
-                config.host_name = args.get(i).cloned().unwrap_or_default();
+                config.host_name = argument(&args, i, "--name");
             }
             "--pin" => {
                 i += 1;
-                config.pin = args.get(i).cloned().unwrap_or_default();
+                config.pin = argument(&args, i, "--pin");
             }
             "--bind" => {
                 i += 1;
-                config.bind = args.get(i).cloned().unwrap_or_default();
+                config.bind = argument(&args, i, "--bind");
             }
             "--local-ip" => {
                 i += 1;
-                config.local_ip = args.get(i).cloned().unwrap_or_default();
+                config.local_ip = argument(&args, i, "--local-ip");
             }
             "--http-port" => {
                 i += 1;
-                config.http_port = parse_port(&args, i, config.http_port);
+                config.http_port = numeric(&args, i, "--http-port");
             }
             "--https-port" => {
                 i += 1;
-                config.https_port = parse_port(&args, i, config.https_port);
+                config.https_port = numeric(&args, i, "--https-port");
             }
             "--rtsp-port" => {
                 i += 1;
-                config.rtsp_port = parse_port(&args, i, config.rtsp_port);
+                config.rtsp_port = numeric(&args, i, "--rtsp-port");
+            }
+            "--max-video-packet" => {
+                i += 1;
+                config.max_video_packet = numeric(&args, i, "--max-video-packet");
+            }
+            "--video-send-buffer-kb" => {
+                i += 1;
+                config.video_send_buffer_kb = numeric(&args, i, "--video-send-buffer-kb");
+            }
+            "--vrr-low-latency" => {
+                config.vrr_low_latency = true;
+            }
+            "--hdr-dynamic-backend" => {
+                i += 1;
+                config.hdr_dynamic_backend = argument(&args, i, "--hdr-dynamic-backend");
             }
             "--help" | "-h" => {
                 help();
@@ -55,6 +70,9 @@ fn main() {
         }
         i += 1;
     }
+
+    let gpu = apollo_host::vendor::gpu_info();
+    println!("{}", apollo_host::vendor::format_matrix(&gpu));
 
     let host = match Host::new(config) {
         Ok(host) => host,
@@ -87,10 +105,32 @@ fn main() {
     }
 }
 
-fn parse_port(args: &[String], index: usize, fallback: u16) -> u16 {
-    args.get(index)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(fallback)
+/// The value after an option. A missing operand is an error, not an empty default, and it
+/// must not consume the following option.
+fn argument(args: &[String], index: usize, name: &str) -> String {
+    match args.get(index) {
+        Some(value) if !value.starts_with("--") => value.clone(),
+        _ => {
+            eprintln!("apollo-rs: {name} needs a value");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// A numeric operand: malformed or out-of-range values are argument errors, not defaults.
+fn numeric<T>(args: &[String], index: usize, name: &str) -> T
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let value = argument(args, index, name);
+    match value.parse() {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("apollo-rs: invalid {name} value {value:?}: {error}");
+            std::process::exit(2);
+        }
+    }
 }
 
 fn help() {
@@ -104,6 +144,14 @@ usage: apollo-rs [options]\n\
   --local-ip <addr>    address advertised in serverinfo/RTSP\n\
   --http-port <port>   default 47989\n\
   --https-port <port>  default 47984\n\
-  --rtsp-port <port>   default 48010"
+  --rtsp-port <port>   default 48010
+\
+  --max-video-packet <bytes>   jumbo video packet offer (0 = off)
+\
+  --video-send-buffer-kb <kib> video socket SO_SNDBUF (default 1024)
+\
+  --vrr-low-latency    1 ms present-paced polling
+\
+  --hdr-dynamic-backend <auto|static|hdr10plus|nvidia_rtx>"
     );
 }

@@ -35,7 +35,7 @@ dependencies = [
  "starfire-protocol",
  "thiserror 2.0.21",
  "tracing",
- "x509-parser 0.16.0",
+ "x509-parser 0.18.1",
 ]
 
 [[package]]
