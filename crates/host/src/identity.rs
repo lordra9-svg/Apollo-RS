@@ -8,7 +8,7 @@
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{DerSignature, Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::DecodePrivateKey;
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use x509_parser::prelude::FromDer;
 
 #[derive(Debug, thiserror::Error)]
@@ -37,7 +37,9 @@ pub struct ServerIdentity {
 
 impl ServerIdentity {
     pub fn generate(common_name: &str) -> Result<Self, IdentityError> {
-        let key_pair = KeyPair::generate()?;
+        // rcgen 0.14 changed KeyPair::generate()'s default to P-384; the pairing
+        // protocol and the client verify P-256, and the cert doc below promises it.
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, common_name);
