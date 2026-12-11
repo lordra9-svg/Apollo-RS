@@ -219,7 +219,7 @@ mod tests {
             for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Intel] {
                 let encoders = encoder_candidates(vendor);
                 assert!(encoders.contains(&"nvenc") && encoders.contains(&"vaapi"), "{vendor:?}");
-                assert_eq!(*encoders.last().unwrap(), "software");
+                assert_eq!(encoders.last(), Some(&"software"));
                 let capture = capture_candidates(vendor);
                 assert!(capture.contains(&"nvfbc") && capture.contains(&"kms"), "{vendor:?}");
             }
@@ -231,7 +231,7 @@ mod tests {
                 for name in ["nvenc", "amdvce", "quicksync"] {
                     assert!(encoders.contains(&name), "{vendor:?} is missing {name}");
                 }
-                assert_eq!(*encoders.last().unwrap(), "software");
+                assert_eq!(encoders.last(), Some(&"software"));
             }
         }
     }

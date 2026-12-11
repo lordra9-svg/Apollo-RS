@@ -84,6 +84,7 @@ fn escape(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     fn config() -> Config {
         Config::default()
@@ -123,21 +124,21 @@ mod tests {
     fn mapped_lan_peer_uses_configured_address() {
         let mut config = config();
         config.local_ip = "192.168.1.10".to_string();
-        let peer = Some("::ffff:192.168.1.20".parse().unwrap());
+        let peer = Some(IpAddr::V6(Ipv4Addr::new(192, 168, 1, 20).to_ipv6_mapped()));
         assert_eq!(advertised_local_ip(&config, peer), "192.168.1.10");
     }
 
     #[test]
     fn mapped_cgnat_peer_uses_loopback() {
         let config = config();
-        let peer = Some("::ffff:100.64.1.2".parse().unwrap());
+        let peer = Some(IpAddr::V6(Ipv4Addr::new(100, 64, 1, 2).to_ipv6_mapped()));
         assert_eq!(advertised_local_ip(&config, peer), "127.0.0.1");
     }
 
     #[test]
     fn ipv6_peer_uses_loopback() {
         let config = config();
-        let peer = Some("2001:db8::1".parse().unwrap());
+        let peer = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)));
         assert_eq!(advertised_local_ip(&config, peer), "127.0.0.1");
     }
 }
