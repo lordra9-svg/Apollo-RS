@@ -56,11 +56,7 @@ pub fn advertised_local_ip(config: &Config, peer: Option<IpAddr>) -> String {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 // A mapped address is an IPv4 client on a dual-stack listener: apply the
                 // IPv4 rule instead of treating every mapped LAN peer as remote.
-                return if is_shared_address_space(v4) {
-                    "127.0.0.1".to_string()
-                } else {
-                    config.local_ip.clone()
-                };
+                return advertised_local_ip(config, Some(IpAddr::V4(v4)));
             }
             if !v6.is_loopback() {
                 "127.0.0.1".to_string()
