@@ -223,10 +223,11 @@ fn resolve_launch_app<'a>(apps: &'a AppList, query: &crate::http::Query) -> Resu
     if appid.is_none() && appuuid.is_empty() {
         return Err((400, "Missing a required launch parameter".to_string()));
     }
-    if let Some(id) = appid.and_then(|value| value.parse::<u32>().ok()) {
-        if let Some(app) = apps.apps.iter().find(|app| app.id == id) {
-            return Ok(app);
-        }
+    let by_id = appid.and_then(|value| value.parse::<u32>().ok());
+    if let Some(app) = apps.apps.iter().find(|app| {
+        by_id == Some(app.id) || (!appuuid.is_empty() && app.uuid == appuuid)
+    }) {
+        return Ok(app);
     }
     // The C++ host logs the requested id/uuid but returns this fixed message.
     Err((404, "Cannot find requested application".to_string()))
@@ -378,6 +379,18 @@ mod tests {
         assert_eq!(resolve_launch_app(&apps, &query(&[("appid", "99")])).unwrap_err().0, 404);
         assert_eq!(resolve_launch_app(&apps, &query(&[("appid", "abc")])).unwrap_err().0, 404);
         assert_eq!(resolve_launch_app(&apps, &query(&[("appuuid", "ABC")])).unwrap_err().0, 404);
+        let uuid = apps.apps[1].uuid.clone();
+        assert_eq!(
+            resolve_launch_app(&apps, &query(&[("appuuid", &uuid)])).unwrap().id,
+            2
+        );
+        // appuuid resolves even when appid is present but unknown, like the C++ host.
+        assert_eq!(
+            resolve_launch_app(&apps, &query(&[("appid", "99"), ("appuuid", &uuid)]))
+                .unwrap()
+                .id,
+            2
+        );
         assert_eq!(resolve_launch_app(&apps, &query(&[])).unwrap_err().0, 400);
     }
 }

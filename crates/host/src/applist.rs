@@ -5,6 +5,8 @@
 #[derive(Debug, Clone)]
 pub struct App {
     pub id: u32,
+    /// Stable UUID advertised in /applist and accepted as appuuid on /launch.
+    pub uuid: String,
     pub title: String,
     pub hdr: bool,
 }
@@ -20,11 +22,13 @@ impl Default for AppList {
             apps: vec![
                 App {
                     id: 1,
+                    uuid: "00000001-0000-4000-8000-000000000001".to_string(),
                     title: "Desktop".to_string(),
                     hdr: false,
                 },
                 App {
                     id: 2,
+                    uuid: "00000002-0000-4000-8000-000000000002".to_string(),
                     title: "Steam Big Picture".to_string(),
                     hdr: false,
                 },
@@ -38,12 +42,14 @@ impl AppList {
         let mut out = String::from(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\">\n",
         );
-        for app in &self.apps {
+        for (idx, app) in self.apps.iter().enumerate() {
             out.push_str("  <App>\n");
             out.push_str(&format!(
                 "    <AppTitle>{}</AppTitle>\n",
                 escape(&app.title)
             ));
+            out.push_str(&format!("    <UUID>{}</UUID>\n", escape(&app.uuid)));
+            out.push_str(&format!("    <IDX>{idx}</IDX>\n"));
             out.push_str(&format!("    <ID>{}</ID>\n", app.id));
             out.push_str(&format!(
                 "    <IsHdrSupported>{}</IsHdrSupported>\n",
@@ -75,6 +81,12 @@ mod tests {
         assert!(xml.contains("<ID>1</ID>"));
         assert!(xml.contains("<IsHdrSupported>0</IsHdrSupported>"));
         assert!(xml.contains("<AppTitle>Steam Big Picture</AppTitle>"));
+        assert!(
+            xml.contains("<UUID>00000001-0000-4000-8000-000000000001</UUID>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<IDX>0</IDX>"), "{xml}");
+        assert!(xml.contains("<IDX>1</IDX>"), "{xml}");
     }
 
     #[test]
@@ -82,6 +94,7 @@ mod tests {
         let list = AppList {
             apps: vec![App {
                 id: 7,
+                uuid: "00000007-0000-4000-8000-000000000007".to_string(),
                 title: "A & B <C> \"D\"".to_string(),
                 hdr: true,
             }],
