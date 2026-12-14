@@ -54,6 +54,9 @@ fn main() {
             "--vrr-low-latency" => {
                 config.vrr_low_latency = true;
             }
+            "--vrr-frame-dedupe" => {
+                config.vrr_frame_dedupe = true;
+            }
             "--hdr-dynamic-backend" => {
                 i += 1;
                 config.hdr_dynamic_backend = argument(&args, i, "--hdr-dynamic-backend");
@@ -151,6 +154,8 @@ usage: apollo-rs [options]\n\
   --video-send-buffer-kb <kib> video socket SO_SNDBUF (default 1024)
 \
   --vrr-low-latency    1 ms present-paced polling
+\
+  --vrr-frame-dedupe   hold an unchanged framebuffer up to 50 ms (opt-in)
 \
   --hdr-dynamic-backend <auto|static|hdr10plus|nvidia_rtx>"
     );

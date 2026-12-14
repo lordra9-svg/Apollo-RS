@@ -26,8 +26,10 @@ pub struct Config {
     pub max_video_packet: u16,
     /// Video socket SO_SNDBUF, in KiB.
     pub video_send_buffer_kb: u32,
-    /// Poll capture at 1 ms and dedupe unchanged frames.
+    /// Poll capture at 1 ms for present-paced capture.
     pub vrr_low_latency: bool,
+    /// Hold an unchanged primary framebuffer for up to 50 ms (KMS, opt-in).
+    pub vrr_frame_dedupe: bool,
     /// auto | static | hdr10plus | nvidia_rtx.
     pub hdr_dynamic_backend: String,
 }
@@ -48,6 +50,7 @@ impl Default for Config {
             max_video_packet: 0,
             video_send_buffer_kb: 1024,
             vrr_low_latency: false,
+            vrr_frame_dedupe: false,
             hdr_dynamic_backend: "auto".to_string(),
         }
     }
@@ -68,5 +71,31 @@ impl Config {
             return Err("video_send_buffer_kb must be 256..=65536".to_string());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_documented_values() {
+        let config = Config::default();
+        assert_eq!(config.max_video_packet, 0);
+        assert_eq!(config.video_send_buffer_kb, 1024);
+        assert!(!config.vrr_low_latency);
+        assert!(!config.vrr_frame_dedupe);
+        assert_eq!(config.hdr_dynamic_backend, "auto");
+    }
+
+    #[test]
+    fn validate_rejects_oversized_packet_and_small_buffer() {
+        let mut config = Config::default();
+        config.max_video_packet = 8193;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.video_send_buffer_kb = 128;
+        assert!(config.validate().is_err());
     }
 }
