@@ -84,16 +84,7 @@ impl Host {
                 } else if let Err((status, message)) = validate_resume_params(&request.query) {
                     return (status, error_xml(status, message));
                 }
-                let body = format!(
-                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-<root status_code=\"200\">\n\
-  <sessionUrl0>rtsp://{ip}:{port}</sessionUrl0>\n\
-  <gamesession>1</gamesession>\n\
-</root>\n",
-                    ip = self.config.local_ip,
-                    port = self.config.rtsp_port
-                );
-                (200, body)
+                (200, session_body(&request.path, &self.config.local_ip, self.config.rtsp_port))
             }
             "/cancel" => (
                 200,
@@ -233,6 +224,19 @@ fn resolve_launch_app<'a>(apps: &'a AppList, query: &crate::http::Query) -> Resu
     Err((404, "Cannot find requested application".to_string()))
 }
 
+/// Success response for /launch and /resume. The C++ host returns
+/// `<gamesession>1</gamesession>` for launch and `<resume>1</resume>` for resume.
+fn session_body(path: &str, ip: &str, port: u16) -> String {
+    let field = if path == "/resume" { "resume" } else { "gamesession" };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+<root status_code=\"200\">\n\
+  <sessionUrl0>rtsp://{ip}:{port}</sessionUrl0>\n\
+  <{field}>1</{field}>\n\
+</root>\n"
+    )
+}
+
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -304,6 +308,18 @@ mod tests {
         ]);
         assert!(validate_launch_params(&full).is_ok());
         assert_eq!(resolve_launch_app(&AppList::default(), &full).unwrap().id, 1);
+    }
+
+    #[test]
+    fn session_response_fields_follow_the_cpp_host() {
+        let launch = session_body("/launch", "192.168.1.5", 48010);
+        assert!(launch.contains("<sessionUrl0>rtsp://192.168.1.5:48010</sessionUrl0>"), "{launch}");
+        assert!(launch.contains("<gamesession>1</gamesession>"), "{launch}");
+        assert!(!launch.contains("<resume>"), "{launch}");
+
+        let resume = session_body("/resume", "192.168.1.5", 48010);
+        assert!(resume.contains("<resume>1</resume>"), "{resume}");
+        assert!(!resume.contains("<gamesession>"), "{resume}");
     }
 
     #[test]
