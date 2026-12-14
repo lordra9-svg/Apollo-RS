@@ -127,3 +127,17 @@ pub fn verify_cert_signature(
         other => Err(IdentityError::UnsupportedKey(other.to_string())),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_identity_signs_and_verifies() {
+        let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let message = b"pairing-challenge";
+        let signature = identity.sign(message).unwrap();
+        verify_cert_signature(identity.cert_pem.as_bytes(), message, &signature).unwrap();
+        assert!(verify_cert_signature(identity.cert_pem.as_bytes(), b"other", &signature).is_err());
+    }
+}
