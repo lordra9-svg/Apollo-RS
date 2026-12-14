@@ -59,6 +59,9 @@ impl Host {
                 )
             }
             "/pair" => {
+                if !self.config.enable_pairing {
+                    return (403, error_xml(403, "Pairing is disabled for this instance"));
+                }
                 let reply = self.pairing.handle(&request.query);
                 (reply.status_code, reply.to_xml())
             }
@@ -235,6 +238,28 @@ mod tests {
             query.insert(key, value);
         }
         query
+    }
+
+    #[test]
+    fn pairing_can_be_disabled() {
+        let request = Request {
+            method: "GET".to_string(),
+            path: "/pair".to_string(),
+            query: crate::http::Query::default(),
+            peer: None,
+        };
+        let disabled = Config {
+            enable_pairing: false,
+            ..Config::default()
+        };
+        let host = Host::new(disabled).unwrap();
+        let (status, body) = host.handle(&request);
+        assert_eq!(status, 403);
+        assert!(body.contains("Pairing is disabled"), "{body}");
+
+        let host = Host::new(Config::default()).unwrap();
+        let (status, _) = host.handle(&request);
+        assert_eq!(status, 400);
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub struct Config {
     pub rtsp_port: u16,
     /// Four-digit pairing PIN. Pairing is refused unless this is set.
     pub pin: String,
+    /// Whether /pair accepts new pairings (C++ enable_pairing).
+    pub enable_pairing: bool,
     pub app_version: String,
     pub gfe_version: String,
     /// Stable host identity (hex). Random per process unless persisted.
@@ -47,6 +49,7 @@ impl Default for Config {
             https_port: 47984,
             rtsp_port: 48010,
             pin: "1234".to_string(),
+            enable_pairing: true,
             app_version: "0.1.0".to_string(),
             gfe_version: "3.23.0.74".to_string(),
             server_unique_id: hex::encode_upper(&random_bytes::<16>().unwrap_or([0u8; 16])),
@@ -93,6 +96,7 @@ mod tests {
     #[test]
     fn defaults_match_documented_values() {
         let config = Config::default();
+        assert!(config.enable_pairing);
         assert_eq!(config.max_video_packet, 0);
         assert_eq!(config.video_send_buffer_kb, 1024);
         assert!(!config.vrr_low_latency);
