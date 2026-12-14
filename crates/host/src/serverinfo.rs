@@ -8,8 +8,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 pub fn render(config: &Config, paired: bool, peer: Option<IpAddr>) -> String {
     let local_ip = advertised_local_ip(config, peer);
-    let max_packet = (config.max_video_packet.min(8192)) & !0xF;
-    let max_video_packet = if max_packet > 1400 {
+    let max_packet = crate::video_packet::configured(config.max_video_packet);
+    let max_video_packet = if max_packet != 0 {
         format!("  <MaxVideoPacket>{max_packet}</MaxVideoPacket>\n")
     } else {
         String::new()

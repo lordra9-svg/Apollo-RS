@@ -18,6 +18,7 @@ pub mod pairing;
 pub mod serverinfo;
 pub mod tls;
 pub mod vendor;
+pub mod video_packet;
 
 pub use config::Config;
 pub use host::Host;
