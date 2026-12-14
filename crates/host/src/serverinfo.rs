@@ -32,7 +32,8 @@ pub fn render(config: &Config, paired: bool, peer: Option<IpAddr>) -> String {
 {max_video_packet}\
   <PairStatus>{pair_status}</PairStatus>\n\
   <currentgame>0</currentgame>\n\
-  <state>IDLE</state>\n\
+  <currentgameuuid></currentgameuuid>\n\
+  <state>SUNSHINE_SERVER_FREE</state>\n\
   <VideoCodec>HEVC</VideoCodec>\n\
 </root>\n",
         hostname = escape(&config.host_name),
@@ -90,6 +91,17 @@ mod tests {
 
     fn config() -> Config {
         Config::default()
+    }
+
+    #[test]
+    fn reports_idle_state_like_the_cpp_host() {
+        let xml = render(&Config::default(), false, None);
+        assert!(xml.contains("<state>SUNSHINE_SERVER_FREE</state>"), "{xml}");
+        assert!(xml.contains("<currentgame>0</currentgame>"), "{xml}");
+        assert!(
+            xml.contains("<currentgameuuid></currentgameuuid>"),
+            "{xml}"
+        );
     }
 
     #[test]
