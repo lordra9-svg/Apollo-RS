@@ -70,6 +70,12 @@ impl Config {
         if !(256..=65536).contains(&self.video_send_buffer_kb) {
             return Err("video_send_buffer_kb must be 256..=65536".to_string());
         }
+        if !crate::hdr::valid_requested(&self.hdr_dynamic_backend) {
+            return Err(format!(
+                "hdr_dynamic_backend {:?} is not auto/static/hdr10plus/nvidia_rtx",
+                self.hdr_dynamic_backend
+            ));
+        }
         Ok(())
     }
 }
@@ -86,6 +92,16 @@ mod tests {
         assert!(!config.vrr_low_latency);
         assert!(!config.vrr_frame_dedupe);
         assert_eq!(config.hdr_dynamic_backend, "auto");
+    }
+
+    #[test]
+    fn validate_rejects_unknown_hdr_backend() {
+        let mut config = Config::default();
+        assert!(config.validate().is_ok());
+        config.hdr_dynamic_backend = "nvidia_rtx".to_string();
+        assert!(config.validate().is_ok());
+        config.hdr_dynamic_backend = "bogus".to_string();
+        assert!(config.validate().is_err());
     }
 
     #[test]

@@ -24,6 +24,14 @@ pub struct Selection {
     pub dynamic: bool,
 }
 
+/// Whether `value` names a backend (including the documented CLI aliases).
+pub fn valid_requested(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "auto" | "static" | "static_hdr10" | "hdr10plus" | "hdr10+" | "nvidia_rtx" | "rtx"
+    )
+}
+
 pub fn parse_requested(value: &str) -> Requested {
     match value.to_ascii_lowercase().as_str() {
         "static" | "static_hdr10" => Requested::StaticHdr10,
