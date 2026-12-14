@@ -143,6 +143,7 @@ fn serverinfo_and_applist_route() {
         path: "/serverinfo".to_string(),
         query: Query::default(),
         peer: None,
+        secure: false,
     };
     let (status, body) = host.handle(&request);
     assert_eq!(status, 200);
@@ -154,6 +155,7 @@ fn serverinfo_and_applist_route() {
         path: "/applist".to_string(),
         query: Query::default(),
         peer: None,
+        secure: false,
     };
     let (status, body) = host.handle(&request);
     assert_eq!(status, 200);

@@ -41,6 +41,10 @@ pub struct Request {
     pub query: Query,
     /// Peer address, when known; used for the CGNAT/IPv6 LocalIP rule.
     pub peer: Option<SocketAddr>,
+    /// True when the request arrived over the TLS listener, where the client
+    /// certificate was already verified. /serverinfo uses it for PairStatus,
+    /// matching the C++ host.
+    pub secure: bool,
 }
 
 pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Option<Request>> {
@@ -84,6 +88,7 @@ pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Option<Request>> {
         path,
         query,
         peer: None,
+        secure: false,
     }))
 }
 

@@ -48,11 +48,10 @@ impl Host {
         }
         match request.path.as_str() {
             "/serverinfo" => {
-                let paired = request
-                    .query
-                    .get("uniqueid")
-                    .map(|id| self.pairing.is_paired(id))
-                    .unwrap_or(false);
+                // Parity with the C++ host: PairStatus is 1 only over HTTPS
+                // (where the client certificate is verified) and only when the
+                // query names a uniqueid. Plain HTTP always reports 0.
+                let paired = request.secure && request.query.get("uniqueid").is_some();
                 (
                     200,
                     serverinfo::render(&self.config, paired, request.peer.map(|p| p.ip())),
@@ -180,6 +179,7 @@ fn handle_https(stream: TcpStream, config: Arc<ServerConfig>, state: &Host) -> i
         return Ok(());
     };
     request.peer = peer;
+    request.secure = true;
     let (status, body) = state.handle(&request);
     http::write_response(
         &mut tls,
@@ -261,6 +261,7 @@ mod tests {
             path: "/pair".to_string(),
             query: crate::http::Query::default(),
             peer: None,
+            secure: false,
         };
         let disabled = Config {
             enable_pairing: false,
@@ -293,6 +294,30 @@ mod tests {
     }
 
     #[test]
+    fn serverinfo_pair_status_requires_https_and_uniqueid() {
+        let host = Host::new(Config::default()).unwrap();
+        let make = |secure: bool, uniqueid: Option<&str>| {
+            let mut query = crate::http::Query::default();
+            if let Some(id) = uniqueid {
+                query.insert("uniqueid", id);
+            }
+            Request {
+                method: "GET".to_string(),
+                path: "/serverinfo".to_string(),
+                query,
+                peer: None,
+                secure,
+            }
+        };
+        let (_, body) = host.handle(&make(true, Some("abc")));
+        assert!(body.contains("<PairStatus>1</PairStatus>"), "{body}");
+        let (_, body) = host.handle(&make(true, None));
+        assert!(body.contains("<PairStatus>0</PairStatus>"), "{body}");
+        let (_, body) = host.handle(&make(false, Some("abc")));
+        assert!(body.contains("<PairStatus>0</PairStatus>"), "{body}");
+    }
+
+    #[test]
     fn cancel_returns_the_cancel_field() {
         let host = Host::new(Config::default()).unwrap();
         let request = Request {
@@ -300,6 +325,7 @@ mod tests {
             path: "/cancel".to_string(),
             query: crate::http::Query::default(),
             peer: None,
+            secure: false,
         };
         let (status, body) = host.handle(&request);
         assert_eq!(status, 200);
