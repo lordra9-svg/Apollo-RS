@@ -72,6 +72,11 @@ impl Host {
                 if !paired {
                     return (401, error_xml(401, "Client is not paired"));
                 }
+                if request.path == "/launch" {
+                    if let Err((status, message)) = resolve_launch_app(&self.apps, &request.query) {
+                        return (status, error_xml(status, &message));
+                    }
+                }
                 let body = format!(
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 <root status_code=\"200\">\n\
@@ -176,6 +181,30 @@ fn handle_https(stream: TcpStream, config: Arc<ServerConfig>, state: &Host) -> i
     )
 }
 
+/// Resolve the application a /launch request names, matching the C++ host:
+/// `appid` is looked up by id and `appuuid` by UUID; a missing id/uuid pair is
+/// a 400 and an unknown app is a 404.
+fn resolve_launch_app<'a>(apps: &'a AppList, query: &crate::http::Query) -> Result<&'a crate::applist::App, (u16, String)> {
+    let appid = query.get("appid");
+    let appuuid = query.get("appuuid").unwrap_or("");
+    if appid.is_none() && appuuid.is_empty() {
+        return Err((400, "Missing a required launch parameter".to_string()));
+    }
+    if let Some(id) = appid.and_then(|value| value.parse::<u32>().ok()) {
+        if let Some(app) = apps.apps.iter().find(|app| app.id == id) {
+            return Ok(app);
+        }
+    }
+    Err((
+        404,
+        format!(
+            "Couldn't find app with ID [{}] or UUID [{}]",
+            appid.unwrap_or(""),
+            appuuid
+        ),
+    ))
+}
+
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -191,4 +220,38 @@ fn error_xml(status: u16, message: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"{status}\" status_message=\"{message}\"/>\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(pairs: &[(&str, &str)]) -> crate::http::Query {
+        let mut query = crate::http::Query::default();
+        for (key, value) in pairs {
+            query.insert(key, value);
+        }
+        query
+    }
+
+    #[test]
+    fn launch_resolves_known_apps_and_rejects_unknown() {
+        let apps = AppList::default();
+        assert_eq!(
+            resolve_launch_app(&apps, &query(&[("appid", "1")])).unwrap().title,
+            "Desktop"
+        );
+        assert_eq!(
+            resolve_launch_app(&apps, &query(&[("appid", "2")])).unwrap().title,
+            "Steam Big Picture"
+        );
+        assert_eq!(
+            resolve_launch_app(&apps, &query(&[("appid", "1"), ("appuuid", "x")])).unwrap().id,
+            1
+        );
+        assert_eq!(resolve_launch_app(&apps, &query(&[("appid", "99")])).unwrap_err().0, 404);
+        assert_eq!(resolve_launch_app(&apps, &query(&[("appid", "abc")])).unwrap_err().0, 404);
+        assert_eq!(resolve_launch_app(&apps, &query(&[("appuuid", "ABC")])).unwrap_err().0, 404);
+        assert_eq!(resolve_launch_app(&apps, &query(&[])).unwrap_err().0, 400);
+    }
 }
