@@ -343,30 +343,39 @@ impl PairingState {
         &self,
         session: &mut Session,
         secret_hex: &str,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<BTreeMap<String, String>, PairFailure> {
         if session.phase != Phase::ServerChallengeResp {
-            return Err("Out of order call to clientpairingsecret".to_string());
+            return Err(PairFailure::BadRequest(
+                "Out of order call to clientpairingsecret".to_string(),
+            ));
         }
-        let blob = hex::decode(secret_hex).map_err(|e| e.to_string())?;
+        let blob =
+            hex::decode(secret_hex).map_err(|e| PairFailure::BadRequest(e.to_string()))?;
         if blob.len() <= 16 {
-            return Err("Client pairing secret too short".to_string());
+            return Err(PairFailure::BadRequest(
+                "Client pairing secret too short".to_string(),
+            ));
         }
         let (secret, signature) = blob.split_at(16);
 
-        let client_signature = cert_signature(&session.client_cert).map_err(|e| e.to_string())?;
+        let client_signature = cert_signature(&session.client_cert)
+            .map_err(|_| PairFailure::BadRequest("Invalid client certificate".to_string()))?;
 
         let mut data = session.server_challenge.to_vec();
         data.extend_from_slice(&client_signature);
         data.extend_from_slice(secret);
         let hash = sha256(&[&data]);
 
+        // The C++ host logs the mismatch but still answers 200 with paired=0.
         if hash.as_slice() != session.client_hash.as_slice() {
-            return Err("Challenge hash mismatch".to_string());
+            return Err(PairFailure::Mismatch);
         }
-        verify_cert_signature(&session.client_cert, secret, signature)
-            .map_err(|e| e.to_string())?;
+        if verify_cert_signature(&session.client_cert, secret, signature).is_err() {
+            return Err(PairFailure::Mismatch);
+        }
 
-        let der = cert_der(&session.client_cert).map_err(|e| e.to_string())?;
+        let der = cert_der(&session.client_cert)
+            .map_err(|_| PairFailure::BadRequest("Invalid client certificate".to_string()))?;
         self.trusted.add(der);
         session.phase = Phase::Paired;
 
