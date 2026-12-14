@@ -81,6 +81,8 @@ impl Host {
                     if let Err((status, message)) = validate_launch_params(&request.query) {
                         return (status, error_xml(status, message));
                     }
+                } else if let Err((status, message)) = validate_resume_params(&request.query) {
+                    return (status, error_xml(status, message));
                 }
                 let body = format!(
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
@@ -201,6 +203,17 @@ fn validate_launch_params(query: &crate::http::Query) -> Result<(), (u16, &'stat
     Ok(())
 }
 
+/// The C++ host requires rikey and rikeyid on /resume as well; localAudioPlayMode
+/// is optional there (newer clients send it).
+fn validate_resume_params(query: &crate::http::Query) -> Result<(), (u16, &'static str)> {
+    for key in ["rikey", "rikeyid"] {
+        if query.get(key).is_none() {
+            return Err((400, "Missing a required resume parameter"));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the application a /launch request names, matching the C++ host:
 /// `appid` is looked up by id and `appuuid` by UUID; a missing id/uuid pair is
 /// a 400 and an unknown app is a 404.
@@ -215,14 +228,8 @@ fn resolve_launch_app<'a>(apps: &'a AppList, query: &crate::http::Query) -> Resu
             return Ok(app);
         }
     }
-    Err((
-        404,
-        format!(
-            "Couldn't find app with ID [{}] or UUID [{}]",
-            appid.unwrap_or(""),
-            appuuid
-        ),
-    ))
+    // The C++ host logs the requested id/uuid but returns this fixed message.
+    Err((404, "Cannot find requested application".to_string()))
 }
 
 fn reason(status: u16) -> &'static str {
@@ -237,6 +244,11 @@ fn reason(status: u16) -> &'static str {
 }
 
 fn error_xml(status: u16, message: &str) -> String {
+    let message = message
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
     format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"{status}\" status_message=\"{message}\"/>\n"
     )
@@ -291,6 +303,22 @@ mod tests {
         ]);
         assert!(validate_launch_params(&full).is_ok());
         assert_eq!(resolve_launch_app(&AppList::default(), &full).unwrap().id, 1);
+    }
+
+    #[test]
+    fn resume_requires_rikey_and_rikeyid() {
+        assert_eq!(validate_resume_params(&query(&[])).unwrap_err().0, 400);
+        assert_eq!(
+            validate_resume_params(&query(&[("rikey", "AB")])).unwrap_err().0,
+            400
+        );
+        assert!(validate_resume_params(&query(&[("rikey", "AB"), ("rikeyid", "1")])).is_ok());
+    }
+
+    #[test]
+    fn error_xml_escapes_the_message() {
+        let xml = error_xml(404, "a & <b>\"c\"");
+        assert!(xml.contains("a &amp; &lt;b&gt;&quot;c&quot;"), "{xml}");
     }
 
     #[test]
