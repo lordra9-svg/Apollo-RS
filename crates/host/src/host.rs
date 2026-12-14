@@ -79,6 +79,9 @@ impl Host {
                     if let Err((status, message)) = resolve_launch_app(&self.apps, &request.query) {
                         return (status, error_xml(status, &message));
                     }
+                    if let Err((status, message)) = validate_launch_params(&request.query) {
+                        return (status, error_xml(status, message));
+                    }
                 }
                 let body = format!(
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
@@ -187,6 +190,17 @@ fn handle_https(stream: TcpStream, config: Arc<ServerConfig>, state: &Host) -> i
     )
 }
 
+/// Stream parameters the C++ host requires on /launch (clients such as
+/// Artemis-Qt always send them): rikey, rikeyid and localAudioPlayMode.
+fn validate_launch_params(query: &crate::http::Query) -> Result<(), (u16, &'static str)> {
+    for key in ["rikey", "rikeyid", "localAudioPlayMode"] {
+        if query.get(key).is_none() {
+            return Err((400, "Missing a required launch parameter"));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the application a /launch request names, matching the C++ host:
 /// `appid` is looked up by id and `appuuid` by UUID; a missing id/uuid pair is
 /// a 400 and an unknown app is a 404.
@@ -260,6 +274,22 @@ mod tests {
         let host = Host::new(Config::default()).unwrap();
         let (status, _) = host.handle(&request);
         assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn launch_requires_stream_parameters() {
+        assert_eq!(
+            validate_launch_params(&query(&[("appid", "1")])).unwrap_err().0,
+            400
+        );
+        let full = query(&[
+            ("appid", "1"),
+            ("rikey", "AB"),
+            ("rikeyid", "1"),
+            ("localAudioPlayMode", "0"),
+        ]);
+        assert!(validate_launch_params(&full).is_ok());
+        assert_eq!(resolve_launch_app(&AppList::default(), &full).unwrap().id, 1);
     }
 
     #[test]
