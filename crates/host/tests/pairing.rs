@@ -139,6 +139,37 @@ fn rejects_wrong_pin() {
 }
 
 #[test]
+fn duplicate_getservercert_is_out_of_order() {
+    let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+    let trusted = Arc::new(TrustedCerts::default());
+    let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+    let client = ClientIdentity::generate("duplicate-getservercert").unwrap();
+    let salt = random_bytes::<16>().unwrap();
+
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("phrase", "getservercert");
+    q.insert("salt", &hex::encode_upper(&salt));
+    q.insert("clientcert", &hex::encode_upper(client.cert_pem.as_bytes()));
+    assert_eq!(state.handle(&q).status_code, 200);
+
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 400, "{:?}", reply);
+    assert_eq!(
+        reply.status_message.as_deref(),
+        Some("Out of order call to getservercert")
+    );
+
+    // The failed duplicate drops the session, so the ladder cannot continue.
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("clientchallenge", "00");
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 400, "{:?}", reply);
+    assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
+}
+
+#[test]
 fn unknown_pair_subrequest_is_404_and_keeps_session() {
     let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
     let trusted = Arc::new(TrustedCerts::default());

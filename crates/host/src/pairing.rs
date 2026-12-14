@@ -173,7 +173,18 @@ impl PairingState {
 
         if let Some(phrase) = query.get("phrase") {
             match phrase {
-                "getservercert" => return self.get_server_cert(&unique_id, query),
+                "getservercert" => {
+                    // C++ emplace keeps an existing in-progress session, so a
+                    // second getservercert hits its phase check and fails.
+                    let duplicate = {
+                        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                        sessions.remove(&unique_id).is_some()
+                    };
+                    if duplicate {
+                        return PairReply::fail("Out of order call to getservercert");
+                    }
+                    return self.get_server_cert(&unique_id, query);
+                }
                 "pairchallenge" => {
                     // Finalization over mTLS: the cert is already trusted.
                     let mut fields = BTreeMap::new();
