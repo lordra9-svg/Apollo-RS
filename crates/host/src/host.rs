@@ -71,14 +71,9 @@ impl Host {
             }
             "/applist" => (200, self.apps.to_xml()),
             "/launch" | "/resume" => {
-                let paired = request
-                    .query
-                    .get("uniqueid")
-                    .map(|id| self.pairing.is_paired(id))
-                    .unwrap_or(false);
-                if !paired {
-                    return (401, error_xml(401, "Client is not paired"));
-                }
+                // Client authentication is the mTLS certificate (these routes
+                // are TLS-only); the C++ host does not require a uniqueid query
+                // parameter, and Artemis-Qt sends none on launch/resume.
                 if request.path == "/launch" {
                     if let Err((status, message)) = resolve_launch_app(&self.apps, &request.query) {
                         return (status, error_xml(status, &message));
@@ -325,6 +320,41 @@ mod tests {
         let resume = session_body("/resume", "192.168.1.5", 48010);
         assert!(resume.contains("<resume>1</resume>"), "{resume}");
         assert!(!resume.contains("<gamesession>"), "{resume}");
+    }
+
+    #[test]
+    fn launch_and_resume_authenticate_by_tls_not_uniqueid() {
+        let host = Host::new(Config::default()).unwrap();
+        let make = |path: &str, pairs: &[(&str, &str)]| {
+            let mut query = crate::http::Query::default();
+            for (key, value) in pairs {
+                query.insert(key, value);
+            }
+            Request {
+                method: "GET".to_string(),
+                path: path.to_string(),
+                query,
+                peer: None,
+                secure: true,
+            }
+        };
+
+        let (status, body) = host.handle(&make(
+            "/launch",
+            &[
+                ("appid", "1"),
+                ("rikey", "AB"),
+                ("rikeyid", "1"),
+                ("localAudioPlayMode", "0"),
+            ],
+        ));
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("<gamesession>1</gamesession>"), "{body}");
+
+        let (status, body) =
+            host.handle(&make("/resume", &[("rikey", "AB"), ("rikeyid", "1")]));
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("<resume>1</resume>"), "{body}");
     }
 
     #[test]
