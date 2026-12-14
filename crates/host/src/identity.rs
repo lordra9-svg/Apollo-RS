@@ -23,6 +23,8 @@ pub enum IdentityError {
     Verify(String),
     #[error("unsupported client key algorithm {0}")]
     UnsupportedKey(String),
+    #[error("identity file error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// A host identity: the PEM cert/key pair, the cert's DER, and the X.509
@@ -59,12 +61,70 @@ impl ServerIdentity {
         })
     }
 
+    /// Build an identity from an existing PEM cert/key pair.
+    pub fn from_pem(cert_pem: String, key_pem: String) -> Result<Self, IdentityError> {
+        let der = cert_der(cert_pem.as_bytes())?;
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der)
+            .map_err(|e| IdentityError::Cert(e.to_string()))?;
+        let cert_signature = cert.signature_value.data.to_vec();
+        SigningKey::from_pkcs8_pem(&key_pem).map_err(|e| IdentityError::Key(e.to_string()))?;
+        Ok(Self {
+            cert_pem,
+            key_pem,
+            cert_der: der,
+            cert_signature,
+        })
+    }
+
+    /// Load the persisted cert.pem/key.pem from `dir`, generating and saving a
+    /// new identity when neither exists. The C++ host persists its identity the
+    /// same way so clients keep trusting the pinned server cert across restarts.
+    pub fn load_or_generate(
+        dir: &std::path::Path,
+        common_name: &str,
+    ) -> Result<Self, IdentityError> {
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        if cert_path.exists() || key_path.exists() {
+            let cert_pem = std::fs::read_to_string(&cert_path).map_err(|e| {
+                IdentityError::Cert(format!("{}: {e}", cert_path.display()))
+            })?;
+            let key_pem = std::fs::read_to_string(&key_path)
+                .map_err(|e| IdentityError::Key(format!("{}: {e}", key_path.display())))?;
+            return Self::from_pem(cert_pem, key_pem);
+        }
+        let identity = Self::generate(common_name)?;
+        std::fs::create_dir_all(dir)?;
+        write_private(&key_path, identity.key_pem.as_bytes())?;
+        std::fs::write(&cert_path, identity.cert_pem.as_bytes())?;
+        Ok(identity)
+    }
+
     /// ECDSA-P256/SHA-256, DER-encoded - the form Sunshine/OpenSSL verifies.
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, IdentityError> {
         let key = SigningKey::from_pkcs8_pem(&self.key_pem)
             .map_err(|e| IdentityError::Key(e.to_string()))?;
         let sig: Signature = key.sign(msg);
         Ok(sig.to_der().as_bytes().to_vec())
+    }
+}
+
+fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(data)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)
     }
 }
 
@@ -140,4 +200,62 @@ mod tests {
         verify_cert_signature(identity.cert_pem.as_bytes(), message, &signature).unwrap();
         assert!(verify_cert_signature(identity.cert_pem.as_bytes(), b"other", &signature).is_err());
     }
+    fn temp_identity_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "apollo-rs-id-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn identity_round_trips_through_files() {
+        let dir = temp_identity_dir("roundtrip");
+        let first = ServerIdentity::load_or_generate(&dir, "host-a").unwrap();
+        assert!(dir.join("cert.pem").exists());
+        assert!(dir.join("key.pem").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("key.pem"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let second = ServerIdentity::load_or_generate(&dir, "host-b").unwrap();
+        assert_eq!(first.cert_der, second.cert_der);
+        assert_eq!(first.cert_signature, second.cert_signature);
+        assert_eq!(first.key_pem, second.key_pem);
+        assert_eq!(
+            second.cert_pem,
+            std::fs::read_to_string(dir.join("cert.pem")).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_identity_signs_and_rejects_partial_files() {
+        let dir = temp_identity_dir("partial");
+        let generated = ServerIdentity::load_or_generate(&dir, "host").unwrap();
+        let cert_pem = std::fs::read_to_string(dir.join("cert.pem")).unwrap();
+        let key_pem = std::fs::read_to_string(dir.join("key.pem")).unwrap();
+        let loaded = ServerIdentity::from_pem(cert_pem, key_pem).unwrap();
+        let sig = loaded.sign(b"persisted").unwrap();
+        verify_cert_signature(loaded.cert_pem.as_bytes(), b"persisted", &sig).unwrap();
+        assert_eq!(generated.cert_der, loaded.cert_der);
+
+        // A half-written pair is an error rather than silently regenerating.
+        std::fs::remove_file(dir.join("key.pem")).unwrap();
+        assert!(ServerIdentity::load_or_generate(&dir, "host").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

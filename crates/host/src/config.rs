@@ -36,6 +36,9 @@ pub struct Config {
     pub vrr_frame_dedupe: bool,
     /// auto | static | hdr10plus | nvidia_rtx.
     pub hdr_dynamic_backend: String,
+    /// Directory holding the persisted host cert.pem/key.pem. None = generate
+    /// an ephemeral identity per process, like before.
+    pub identity_dir: Option<String>,
 }
 
 impl Default for Config {
@@ -58,6 +61,7 @@ impl Default for Config {
             vrr_low_latency: false,
             vrr_frame_dedupe: false,
             hdr_dynamic_backend: "auto".to_string(),
+            identity_dir: None,
         }
     }
 }

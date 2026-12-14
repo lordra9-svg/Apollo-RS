@@ -35,6 +35,10 @@ fn main() {
                 i += 1;
                 config.external_ip = argument(&args, i, "--external-ip");
             }
+            "--identity-dir" => {
+                i += 1;
+                config.identity_dir = Some(argument(&args, i, "--identity-dir"));
+            }
             "--http-port" => {
                 i += 1;
                 config.http_port = numeric(&args, i, "--http-port");
@@ -152,6 +156,7 @@ usage: apollo-rs [options]
   --bind <addr>        listen address (default 0.0.0.0)
   --local-ip <addr>    address advertised in serverinfo/RTSP
   --external-ip <addr> public address advertised as ExternalIP (optional)
+  --identity-dir <dir> persist host cert.pem/key.pem across restarts
   --http-port <port>   default 47989
   --https-port <port>  default 47984
   --rtsp-port <port>   default 48010
@@ -179,6 +184,7 @@ mod tests {
             "--bind",
             "--local-ip",
             "--external-ip",
+            "--identity-dir",
             "--http-port",
             "--https-port",
             "--rtsp-port",

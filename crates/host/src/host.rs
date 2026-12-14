@@ -25,8 +25,12 @@ pub struct Host {
 impl Host {
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
-        let identity = ServerIdentity::generate(&config.host_name)
-            .map_err(|e| format!("host identity: {e}"))?;
+        let identity = match config.identity_dir.as_deref() {
+            Some(dir) => ServerIdentity::load_or_generate(std::path::Path::new(dir), &config.host_name)
+                .map_err(|e| format!("host identity: {e}"))?,
+            None => ServerIdentity::generate(&config.host_name)
+                .map_err(|e| format!("host identity: {e}"))?,
+        };
         let trusted = Arc::new(TrustedCerts::default());
         let pairing = Arc::new(PairingState::new(
             &config.pin,
@@ -308,6 +312,26 @@ mod tests {
         ]);
         assert!(validate_launch_params(&full).is_ok());
         assert_eq!(resolve_launch_app(&AppList::default(), &full).unwrap().id, 1);
+    }
+
+    #[test]
+    fn configured_identity_dir_is_reused() {
+        let dir = std::env::temp_dir().join(format!(
+            "apollo-rs-host-id-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = Config {
+            identity_dir: Some(dir.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let first = Host::new(config.clone()).unwrap();
+        let second = Host::new(config).unwrap();
+        assert_eq!(
+            first.pairing.identity().cert_der,
+            second.pairing.identity().cert_der
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
