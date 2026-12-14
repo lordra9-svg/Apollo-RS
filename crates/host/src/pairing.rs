@@ -29,6 +29,13 @@ enum Phase {
     Paired,
 }
 
+enum PairFailure {
+    /// fail_pair in the C++ host: 400 + status_message, session dropped.
+    BadRequest(String),
+    /// clientpairingsecret hash/signature mismatch: 200 with paired=0.
+    Mismatch,
+}
+
 struct Session {
     client_cert: Vec<u8>,
     key: [u8; 16],
@@ -94,6 +101,12 @@ impl PairReply {
             status_message: Some(message.into()),
             fields,
         }
+    }
+
+    pub fn fail_with(status_code: u16, message: impl Into<String>) -> Self {
+        let mut reply = Self::fail(message);
+        reply.status_code = status_code;
+        reply
     }
 
     pub fn to_xml(&self) -> String {
@@ -183,22 +196,32 @@ impl PairingState {
         } else if let Some(secret) = query.get("clientpairingsecret") {
             self.client_pairing_secret(session, secret)
         } else {
-            Err("Invalid pairing request".to_string())
+            // The C++ host returns 404 here without dropping the session.
+            return PairReply::fail_with(404, "Invalid pairing request");
         };
 
+        let paired_phase = session.phase == Phase::Paired;
         match result {
             Ok(fields) => {
-                if session.phase == Phase::Paired {
+                if paired_phase {
                     self.paired_ids
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(unique_id);
+                        .insert(unique_id.clone());
+                    // The C++ host drops the pairing session after completion.
+                    sessions.remove(&unique_id);
                 }
                 PairReply::ok(fields)
             }
-            Err(message) => {
+            Err(PairFailure::BadRequest(message)) => {
                 sessions.remove(&unique_id);
                 PairReply::fail(message)
+            }
+            Err(PairFailure::Mismatch) => {
+                sessions.remove(&unique_id);
+                let mut fields = BTreeMap::new();
+                fields.insert("paired".to_string(), "0".to_string());
+                PairReply::ok(fields)
             }
         }
     }
@@ -254,11 +277,14 @@ impl PairingState {
         &self,
         session: &mut Session,
         challenge_hex: &str,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<BTreeMap<String, String>, PairFailure> {
         if session.phase != Phase::GetServerCert {
-            return Err("Out of order call to clientchallenge".to_string());
+            return Err(PairFailure::BadRequest(
+                "Out of order call to clientchallenge".to_string(),
+            ));
         }
-        let challenge = hex::decode(challenge_hex).map_err(|e| e.to_string())?;
+        let challenge =
+            hex::decode(challenge_hex).map_err(|e| PairFailure::BadRequest(e.to_string()))?;
         let decrypted = aes_ecb_decrypt(&session.key, &challenge);
 
         let mut data = decrypted;
@@ -285,17 +311,20 @@ impl PairingState {
         &self,
         session: &mut Session,
         response_hex: &str,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<BTreeMap<String, String>, PairFailure> {
         if session.phase != Phase::ClientChallenge {
-            return Err("Out of order call to serverchallengeresp".to_string());
+            return Err(PairFailure::BadRequest(
+                "Out of order call to serverchallengeresp".to_string(),
+            ));
         }
-        let response = hex::decode(response_hex).map_err(|e| e.to_string())?;
+        let response =
+            hex::decode(response_hex).map_err(|e| PairFailure::BadRequest(e.to_string()))?;
         session.client_hash = aes_ecb_decrypt(&session.key, &response);
 
         let signature = self
             .identity
             .sign(&session.server_secret)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PairFailure::BadRequest(e.to_string()))?;
         let mut pairing_secret = session.server_secret.to_vec();
         pairing_secret.extend_from_slice(&signature);
 

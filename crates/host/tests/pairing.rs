@@ -85,6 +85,12 @@ fn full_pairing_ladder() {
     assert!(state.is_paired(&client.unique_id));
     assert_eq!(trusted.len(), 1);
     assert!(trusted.contains(&cert_der(client.cert_pem.as_bytes()).unwrap()));
+
+    // The pairing session is dropped once complete (C++ remove_session).
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("clientchallenge", "00");
+    assert_eq!(state.handle(&q).status_code, 400);
 }
 
 #[test]
@@ -126,8 +132,43 @@ fn rejects_wrong_pin() {
     let mut q = Query::default();
     q.insert("uniqueid", &client.unique_id);
     q.insert("clientpairingsecret", &hex::encode_upper(&blob));
-    assert_eq!(state.handle(&q).status_code, 400);
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 200);
+    assert_eq!(reply.fields.get("paired").map(String::as_str), Some("0"));
     assert!(!state.is_paired(&client.unique_id));
+}
+
+#[test]
+fn unknown_pair_subrequest_is_404_and_keeps_session() {
+    let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+    let trusted = Arc::new(TrustedCerts::default());
+    let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+    let client = ClientIdentity::generate("unknown-sub").unwrap();
+    let salt = random_bytes::<16>().unwrap();
+
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("phrase", "getservercert");
+    q.insert("salt", &hex::encode_upper(&salt));
+    q.insert("clientcert", &hex::encode_upper(client.cert_pem.as_bytes()));
+    assert_eq!(state.handle(&q).status_code, 200);
+
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 404, "{:?}", reply);
+    assert_eq!(
+        reply.status_message.as_deref(),
+        Some("Invalid pairing request")
+    );
+
+    // The session survives the unknown sub-request, so the ladder can continue.
+    let key = pin_key(&salt, "1234");
+    let encrypted = aes_ecb_encrypt(&key, &random_bytes::<16>().unwrap());
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("clientchallenge", &hex::encode_upper(&encrypted));
+    assert_eq!(state.handle(&q).status_code, 200);
 }
 
 #[test]
