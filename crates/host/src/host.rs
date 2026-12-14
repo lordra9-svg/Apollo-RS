@@ -46,6 +46,11 @@ impl Host {
         if request.method != "GET" {
             return (405, error_xml(405, "Method not allowed"));
         }
+        // The C++ host registers /applist, /launch, /resume and /cancel only on
+        // its TLS listener; plain HTTP serves just /serverinfo and /pair.
+        if !request.secure && !matches!(request.path.as_str(), "/serverinfo" | "/pair") {
+            return (404, error_xml(404, "Not found"));
+        }
         match request.path.as_str() {
             "/serverinfo" => {
                 // Parity with the C++ host: PairStatus is 1 only over HTTPS
@@ -370,11 +375,38 @@ mod tests {
             path: "/cancel".to_string(),
             query: crate::http::Query::default(),
             peer: None,
-            secure: false,
+            secure: true,
         };
         let (status, body) = host.handle(&request);
         assert_eq!(status, 200);
         assert!(body.contains("<cancel>1</cancel>"), "{body}");
+    }
+
+    #[test]
+    fn plain_http_only_serves_serverinfo_and_pair() {
+        let host = Host::new(Config::default()).unwrap();
+        for path in ["/applist", "/launch", "/resume", "/cancel"] {
+            let request = Request {
+                method: "GET".to_string(),
+                path: path.to_string(),
+                query: crate::http::Query::default(),
+                peer: None,
+                secure: false,
+            };
+            let (status, _) = host.handle(&request);
+            assert_eq!(status, 404, "{path}");
+        }
+        for path in ["/serverinfo", "/pair"] {
+            let request = Request {
+                method: "GET".to_string(),
+                path: path.to_string(),
+                query: crate::http::Query::default(),
+                peer: None,
+                secure: false,
+            };
+            let (status, _) = host.handle(&request);
+            assert_ne!(status, 404, "{path}");
+        }
     }
 
     #[test]

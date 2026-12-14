@@ -227,7 +227,7 @@ fn serverinfo_and_applist_route() {
         path: "/applist".to_string(),
         query: Query::default(),
         peer: None,
-        secure: false,
+        secure: true,
     };
     let (status, body) = host.handle(&request);
     assert_eq!(status, 200);
