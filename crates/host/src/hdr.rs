@@ -85,6 +85,58 @@ pub fn select(requested: Requested, dynamic_setting: bool) -> Selection {
     }
 }
 
+/// Launch-time HDR request override policy.
+///
+/// Behavioral port of the Apollo/Vibepollo hdr_request_policy (independently
+/// implemented): an app may override the paired device's SDR/HDR choice and
+/// 10-bit SDR preference without changing what the client can decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HdrRequest {
+    pub enable_hdr: bool,
+    pub prefer_sdr_10bit: bool,
+    pub force_sdr: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HdrOverride {
+    #[default]
+    Automatic,
+    ForceOn,
+    ForceOff,
+}
+
+impl HdrOverride {
+    /// Parse an override string; anything other than force_on/force_off is automatic.
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "force_on" => Self::ForceOn,
+            "force_off" => Self::ForceOff,
+            _ => Self::Automatic,
+        }
+    }
+}
+
+/// An app-level preference replaces the client's 10-bit SDR preference.
+pub fn resolve_prefer_10bit_sdr(client_preference: bool, app_preference: Option<bool>) -> bool {
+    app_preference.unwrap_or(client_preference)
+}
+
+pub fn apply_hdr_override(state: HdrRequest, choice: HdrOverride) -> HdrRequest {
+    match choice {
+        HdrOverride::ForceOn => HdrRequest {
+            enable_hdr: true,
+            prefer_sdr_10bit: false,
+            force_sdr: false,
+        },
+        HdrOverride::ForceOff => HdrRequest {
+            enable_hdr: false,
+            force_sdr: true,
+            ..state
+        },
+        HdrOverride::Automatic => state,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +145,52 @@ mod tests {
     fn auto_uses_static_unless_dynamic_is_enabled() {
         assert_eq!(select(Requested::Auto, false).backend, Backend::StaticHdr10);
         assert_eq!(select(Requested::Auto, true).backend, Backend::Hdr10Plus);
+    }
+
+    #[test]
+    fn hdr_override_policy_matches_the_host_rules() {
+        assert_eq!(HdrOverride::parse("force_on"), HdrOverride::ForceOn);
+        assert_eq!(HdrOverride::parse("force_off"), HdrOverride::ForceOff);
+        assert_eq!(HdrOverride::parse("automatic"), HdrOverride::Automatic);
+        assert_eq!(HdrOverride::parse("bogus"), HdrOverride::Automatic);
+
+        assert!(!resolve_prefer_10bit_sdr(false, None));
+        assert!(!resolve_prefer_10bit_sdr(true, Some(false)));
+        assert!(resolve_prefer_10bit_sdr(false, Some(true)));
+
+        let base = HdrRequest {
+            enable_hdr: false,
+            prefer_sdr_10bit: true,
+            force_sdr: false,
+        };
+        let on = apply_hdr_override(base, HdrOverride::ForceOn);
+        assert_eq!(
+            on,
+            HdrRequest {
+                enable_hdr: true,
+                prefer_sdr_10bit: false,
+                force_sdr: false
+            }
+        );
+
+        let off = apply_hdr_override(
+            HdrRequest {
+                enable_hdr: true,
+                prefer_sdr_10bit: true,
+                force_sdr: false,
+            },
+            HdrOverride::ForceOff,
+        );
+        assert_eq!(
+            off,
+            HdrRequest {
+                enable_hdr: false,
+                prefer_sdr_10bit: true,
+                force_sdr: true
+            }
+        );
+
+        assert_eq!(apply_hdr_override(base, HdrOverride::Automatic), base);
     }
 
     #[test]
