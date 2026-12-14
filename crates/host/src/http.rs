@@ -69,9 +69,16 @@ pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Option<Request>> {
         return Ok(None);
     };
     let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-    let (path, query) = Query::parse(&target);
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method.is_empty() || !target.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed request line",
+        ));
+    }
+    let method = method.to_string();
+    let (path, query) = Query::parse(target);
     Ok(Some(Request {
         method,
         path,
@@ -123,4 +130,39 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_decodes_percent_and_plus() {
+        let (path, query) = Query::parse("/pair?salt=A%2BB+C&empty&flag=");
+        assert_eq!(path, "/pair");
+        assert_eq!(query.get("salt"), Some("A+B C"));
+        assert_eq!(query.get("empty"), Some(""));
+        assert_eq!(query.get("flag"), Some(""));
+    }
+
+    #[test]
+    fn read_request_parses_and_rejects_malformed_lines() {
+        let mut ok = io::Cursor::new(b"GET /serverinfo?x=1 HTTP/1.1\r\nHost: h\r\n\r\n".to_vec());
+        let request = read_request(&mut ok).unwrap().unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/serverinfo");
+        assert_eq!(request.query.get("x"), Some("1"));
+
+        let mut bad = io::Cursor::new(b"GARBAGE\r\n\r\n".to_vec());
+        let error = read_request(&mut bad).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn write_response_sets_content_length() {
+        let mut out = Vec::new();
+        write_response(&mut out, 200, "OK", "text/xml", "<root/>").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 7\r\n"));
+    }
 }
