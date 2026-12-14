@@ -90,7 +90,10 @@ impl Host {
             }
             "/cancel" => (
                 200,
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"/>\n"
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+<root status_code=\"200\">\n\
+  <cancel>1</cancel>\n\
+</root>\n"
                     .to_string(),
             ),
             _ => (404, error_xml(404, "Not found")),
@@ -232,6 +235,20 @@ mod tests {
             query.insert(key, value);
         }
         query
+    }
+
+    #[test]
+    fn cancel_returns_the_cancel_field() {
+        let host = Host::new(Config::default()).unwrap();
+        let request = Request {
+            method: "GET".to_string(),
+            path: "/cancel".to_string(),
+            query: crate::http::Query::default(),
+            peer: None,
+        };
+        let (status, body) = host.handle(&request);
+        assert_eq!(status, 200);
+        assert!(body.contains("<cancel>1</cancel>"), "{body}");
     }
 
     #[test]
