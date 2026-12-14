@@ -13,6 +13,8 @@ pub struct Config {
     pub bind: String,
     /// Address advertised to clients in /serverinfo and RTSP URLs.
     pub local_ip: String,
+    /// Manually configured public address advertised as ExternalIP; empty when unset.
+    pub external_ip: String,
     pub http_port: u16,
     pub https_port: u16,
     pub rtsp_port: u16,
@@ -40,6 +42,7 @@ impl Default for Config {
             host_name: "Apollo-RS".to_string(),
             bind: "0.0.0.0".to_string(),
             local_ip: "127.0.0.1".to_string(),
+            external_ip: String::new(),
             http_port: 47989,
             https_port: 47984,
             rtsp_port: 48010,

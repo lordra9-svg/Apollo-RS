@@ -31,6 +31,10 @@ fn main() {
                 i += 1;
                 config.local_ip = argument(&args, i, "--local-ip");
             }
+            "--external-ip" => {
+                i += 1;
+                config.external_ip = argument(&args, i, "--external-ip");
+            }
             "--http-port" => {
                 i += 1;
                 config.http_port = numeric(&args, i, "--http-port");
