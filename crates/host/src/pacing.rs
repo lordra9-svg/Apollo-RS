@@ -33,8 +33,12 @@ pub struct Dedupe {
 impl Dedupe {
     pub const MAX_HOLD: Duration = Duration::from_millis(50);
 
-    pub fn observe(
-        &mut self,
+    /// Whether a capture at this key would duplicate the last one.
+    ///
+    /// Leaves the state alone, so a caller commits only after the frame was
+    /// actually acquired (a failed capture stays retryable on the next poll).
+    pub fn check(
+        &self,
         fb: u32,
         cursor_fb: u32,
         cursor_x: i32,
@@ -53,17 +57,36 @@ impl Dedupe {
         if !changed {
             if let Some(last) = self.last_change {
                 if now.saturating_sub(last) < Self::MAX_HOLD {
-                    self.holds += 1;
                     return Decision::Hold;
                 }
             }
         }
+        Decision::Capture
+    }
+
+    /// Record that the frame at this key was acquired.
+    pub fn commit(&mut self, fb: u32, cursor_fb: u32, cursor_x: i32, cursor_y: i32, now: Duration) {
         self.last_fb = fb;
         self.last_cursor_fb = cursor_fb;
         self.last_cursor_x = cursor_x;
         self.last_cursor_y = cursor_y;
         self.last_change = Some(now);
         self.captures += 1;
+    }
+
+    pub fn observe(
+        &mut self,
+        fb: u32,
+        cursor_fb: u32,
+        cursor_x: i32,
+        cursor_y: i32,
+        now: Duration,
+    ) -> Decision {
+        if self.check(fb, cursor_fb, cursor_x, cursor_y, now) == Decision::Hold {
+            self.holds += 1;
+            return Decision::Hold;
+        }
+        self.commit(fb, cursor_fb, cursor_x, cursor_y, now);
         Decision::Capture
     }
 
@@ -113,6 +136,23 @@ mod tests {
             Decision::Capture
         );
         assert_eq!(dedupe.captures(), 4);
+    }
+
+    #[test]
+    fn check_does_not_commit_state() {
+        let mut dedupe = Dedupe::default();
+        let t0 = Duration::ZERO;
+        assert_eq!(dedupe.check(1, 0, 0, 0, t0), Decision::Capture);
+        assert_eq!(
+            dedupe.check(1, 0, 0, 0, t0 + Duration::from_millis(10)),
+            Decision::Capture
+        );
+        dedupe.commit(1, 0, 0, 0, t0);
+        assert_eq!(
+            dedupe.check(1, 0, 0, 0, t0 + Duration::from_millis(10)),
+            Decision::Hold
+        );
+        assert_eq!(dedupe.captures(), 1);
     }
 
     #[test]

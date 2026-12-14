@@ -96,22 +96,31 @@ mod tests {
 
     #[test]
     fn validate_rejects_unknown_hdr_backend() {
-        let mut config = Config::default();
-        assert!(config.validate().is_ok());
-        config.hdr_dynamic_backend = "nvidia_rtx".to_string();
-        assert!(config.validate().is_ok());
-        config.hdr_dynamic_backend = "bogus".to_string();
-        assert!(config.validate().is_err());
+        assert!(Config::default().validate().is_ok());
+        let known = Config {
+            hdr_dynamic_backend: "nvidia_rtx".to_string(),
+            ..Config::default()
+        };
+        assert!(known.validate().is_ok());
+        let bogus = Config {
+            hdr_dynamic_backend: "bogus".to_string(),
+            ..Config::default()
+        };
+        assert!(bogus.validate().is_err());
     }
 
     #[test]
     fn validate_rejects_oversized_packet_and_small_buffer() {
-        let mut config = Config::default();
-        config.max_video_packet = 8193;
-        assert!(config.validate().is_err());
+        let oversized = Config {
+            max_video_packet: 8193,
+            ..Config::default()
+        };
+        assert!(oversized.validate().is_err());
 
-        let mut config = Config::default();
-        config.video_send_buffer_kb = 128;
-        assert!(config.validate().is_err());
+        let small_buffer = Config {
+            video_send_buffer_kb: 128,
+            ..Config::default()
+        };
+        assert!(small_buffer.validate().is_err());
     }
 }
