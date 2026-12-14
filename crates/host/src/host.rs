@@ -246,8 +246,11 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -389,6 +392,15 @@ mod tests {
             400
         );
         assert!(validate_resume_params(&query(&[("rikey", "AB"), ("rikeyid", "1")])).is_ok());
+    }
+
+    #[test]
+    fn reason_phrases_match_standard_http_names() {
+        assert_eq!(reason(200), "OK");
+        assert_eq!(reason(400), "Bad Request");
+        assert_eq!(reason(403), "Forbidden");
+        assert_eq!(reason(404), "Not Found");
+        assert_eq!(reason(405), "Method Not Allowed");
     }
 
     #[test]
