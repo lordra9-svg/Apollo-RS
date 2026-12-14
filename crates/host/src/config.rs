@@ -67,6 +67,9 @@ impl Config {
         if self.http_port == self.https_port {
             return Err("http and https ports must differ".to_string());
         }
+        if self.local_ip.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!("local_ip {:?} is not an IP address", self.local_ip));
+        }
         if self.max_video_packet > 8192 {
             return Err("max_video_packet must be at most 8192".to_string());
         }
@@ -95,6 +98,21 @@ mod tests {
         assert!(!config.vrr_low_latency);
         assert!(!config.vrr_frame_dedupe);
         assert_eq!(config.hdr_dynamic_backend, "auto");
+    }
+
+    #[test]
+    fn validate_requires_an_ip_local_address() {
+        assert!(Config::default().validate().is_ok());
+        let ipv6 = Config {
+            local_ip: "fd00::1".to_string(),
+            ..Config::default()
+        };
+        assert!(ipv6.validate().is_ok());
+        let hostname = Config {
+            local_ip: "host.local".to_string(),
+            ..Config::default()
+        };
+        assert!(hostname.validate().is_err());
     }
 
     #[test]
