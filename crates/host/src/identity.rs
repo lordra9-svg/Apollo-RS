@@ -167,12 +167,127 @@ fn write_new_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     Ok(())
 }
 
+#[cfg(windows)]
+fn windows_extended_path_wide(path: &std::path::Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = std::path::absolute(path)?;
+    let wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let mut extended = Vec::with_capacity(wide.len() + 8);
+    if wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]) {
+        extended.extend_from_slice(&wide);
+    } else if wide.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+        extended.extend("\\\\?\\UNC\\".encode_utf16());
+        extended.extend_from_slice(&wide[2..]);
+    } else {
+        extended.extend("\\\\?\\".encode_utf16());
+        extended.extend_from_slice(&wide);
+    }
+    extended.push(0);
+    Ok(extended)
+}
+
+#[cfg(windows)]
+fn current_user_sid_string() -> std::io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut needed = 0u32;
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { CloseHandle(token) };
+        return Err(error);
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        let error = std::io::Error::last_os_error();
+        unsafe { CloseHandle(token) };
+        return Err(error);
+    }
+    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut sid_string_ptr = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut sid_string_ptr) } == 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { CloseHandle(token) };
+        return Err(error);
+    }
+    let len = unsafe {
+        let mut len = 0usize;
+        while *sid_string_ptr.add(len) != 0 {
+            len += 1;
+        }
+        len
+    };
+    let sid_string =
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_string_ptr, len) });
+    unsafe {
+        LocalFree(sid_string_ptr as _);
+        CloseHandle(token);
+    }
+    Ok(sid_string)
+}
+
+#[cfg(windows)]
+fn ensure_windows_volume_supports_acls(wide_path: &[u16]) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
+
+    let mut volume = vec![0u16; 32768];
+    if unsafe { GetVolumePathNameW(wide_path.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) }
+        == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut flags = 0u32;
+    if unsafe {
+        GetVolumeInformationW(
+            volume.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & FILE_PERSISTENT_ACLS == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "identity directory is on a volume that does not support persistent ACLs",
+        ));
+    }
+    Ok(())
+}
+
 /// Create the key file exclusively with a protected DACL granting full
-/// control only to SYSTEM and the object owner (no inherited ACEs) and no
-/// share mode, so no other process can open it between creation and writing.
+/// control to SYSTEM, Owner Rights and the creating user's SID (no inherited
+/// ACEs) and no share mode, so no other process can open it between creation
+/// and writing.
 #[cfg(windows)]
 fn create_private_file_windows(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{FromRawHandle, RawHandle};
     use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
@@ -183,8 +298,14 @@ fn create_private_file_windows(path: &std::path::Path) -> std::io::Result<std::f
         CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE,
     };
 
-    // Protected DACL (P): no inherited ACEs; SYSTEM and Owner Rights only.
-    let sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;OW)\0".encode_utf16().collect();
+    let wide = windows_extended_path_wide(path)?;
+    ensure_windows_volume_supports_acls(&wide)?;
+    let user_sid = current_user_sid_string()?;
+    // Protected DACL (P): no inherited ACEs; SYSTEM, Owner Rights and the
+    // creating user's SID (needed when an elevated token creates the file with
+    // Administrators as owner).
+    let sddl_text = format!("D:P(A;;FA;;;SY)(A;;FA;;;OW)(A;;FA;;;{user_sid})\0");
+    let sddl: Vec<u16> = sddl_text.encode_utf16().collect();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -202,7 +323,6 @@ fn create_private_file_windows(path: &std::path::Path) -> std::io::Result<std::f
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -357,6 +477,29 @@ mod tests {
         std::fs::remove_file(dir.join("key.pem")).unwrap();
         assert!(ServerIdentity::load_or_generate(&dir, "host").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_identity_dir_paths_are_supported() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "apollo-rs-long-{}-{nanos}",
+            std::process::id()
+        ));
+        let dir = root
+            .join("a".repeat(100))
+            .join("b".repeat(100))
+            .join("c".repeat(100));
+        let _ = std::fs::remove_dir_all(&root);
+        let identity = ServerIdentity::load_or_generate(&dir, "long").unwrap();
+        assert!(dir.join("key.pem").exists());
+        let loaded = ServerIdentity::load_or_generate(&dir, "long").unwrap();
+        assert_eq!(identity.cert_der, loaded.cert_der);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
