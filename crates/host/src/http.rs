@@ -20,7 +20,8 @@ impl Query {
         let mut map = BTreeMap::new();
         for pair in raw.split('&').filter(|s| !s.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            map.insert(percent_decode(k), percent_decode(v));
+            // SimpleWeb percent-decodes values only; field names stay literal.
+            map.insert(k.to_string(), percent_decode(v));
         }
         (path, Self { map })
     }
@@ -148,6 +149,14 @@ mod tests {
         assert_eq!(query.get("salt"), Some("A+B C"));
         assert_eq!(query.get("empty"), Some(""));
         assert_eq!(query.get("flag"), Some(""));
+    }
+
+    #[test]
+    fn query_keys_stay_literal_like_simpleweb() {
+        let (_, query) = Query::parse("/pair?%75niqueid=x&uniqueid=y");
+        assert_eq!(query.get("%75niqueid"), Some("x"));
+        assert_eq!(query.get("uniqueid"), Some("y"));
+        assert_eq!(query.get("uniqu..."), None);
     }
 
     #[test]
