@@ -145,29 +145,19 @@ fn write_new(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
 
 fn write_new_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    #[cfg(unix)]
-    let opened = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-    };
-    #[cfg(not(unix))]
-    let opened = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path);
-    let mut file = opened?;
-
-    // Restrict access to the key before writing any PEM bytes on Windows.
     #[cfg(windows)]
-    if let Err(e) = restrict_windows_key_acl(path) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(e);
-    }
+    let mut file = create_private_file_windows(path)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)?
+    };
 
     if let Err(e) = file.write_all(data) {
         drop(file);
@@ -177,29 +167,66 @@ fn write_new_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     Ok(())
 }
 
+/// Create the key file exclusively with a protected DACL granting full
+/// control only to SYSTEM and the object owner (no inherited ACEs) and no
+/// share mode, so no other process can open it between creation and writing.
 #[cfg(windows)]
-fn restrict_windows_key_acl(path: &std::path::Path) -> std::io::Result<()> {
-    use std::process::Command;
-    let user = std::env::var("USERNAME").map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "USERNAME is not set")
-    })?;
-    // Remove inherited ACEs and grant only the current user full control.
-    let output = Command::new("icacls")
-        .arg(path)
-        .arg("/inheritance:r")
-        .arg("/grant:r")
-        .arg(format!("{user}:F"))
-        .output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "icacls failed to restrict key ACL: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        ));
+fn create_private_file_windows(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE,
+    };
+
+    // Protected DACL (P): no inherited ACEs; SYSTEM and Owner Rights only.
+    let sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;OW)\0".encode_utf16().collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_NONE,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    let error = if handle == INVALID_HANDLE_VALUE {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        LocalFree(descriptor as _);
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    // SAFETY: handle is a valid owned Win32 handle; File takes ownership.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle as RawHandle) })
 }
 
 /// The X.509 signatureValue of a cert (PEM or DER) - the bytes the pairing
