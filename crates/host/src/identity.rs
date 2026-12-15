@@ -86,18 +86,38 @@ impl ServerIdentity {
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
         if cert_path.exists() || key_path.exists() {
-            let cert_pem = std::fs::read_to_string(&cert_path).map_err(|e| {
-                IdentityError::Cert(format!("{}: {e}", cert_path.display()))
-            })?;
-            let key_pem = std::fs::read_to_string(&key_path)
-                .map_err(|e| IdentityError::Key(format!("{}: {e}", key_path.display())))?;
-            return Self::from_pem(cert_pem, key_pem);
+            return Self::load_existing(&cert_path, &key_path);
         }
         let identity = Self::generate(common_name)?;
         std::fs::create_dir_all(dir)?;
-        write_private(&key_path, identity.key_pem.as_bytes())?;
-        std::fs::write(&cert_path, identity.cert_pem.as_bytes())?;
+
+        // Claim ownership of the new pair by creating the key exclusively. If a
+        // concurrent initializer won the race, load its pair instead of writing.
+        match write_new_private(&key_path, identity.key_pem.as_bytes()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Self::load_existing(&cert_path, &key_path);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if let Err(e) = write_new(&cert_path, identity.cert_pem.as_bytes()) {
+            // Roll back our key so a retry after a transient failure is not stuck
+            // with a partial key-only identity.
+            let _ = std::fs::remove_file(&key_path);
+            return Err(e.into());
+        }
         Ok(identity)
+    }
+
+    fn load_existing(
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+    ) -> Result<Self, IdentityError> {
+        let cert_pem = std::fs::read_to_string(cert_path)
+            .map_err(|e| IdentityError::Cert(format!("{}: {e}", cert_path.display())))?;
+        let key_pem = std::fs::read_to_string(key_path)
+            .map_err(|e| IdentityError::Key(format!("{}: {e}", key_path.display())))?;
+        Self::from_pem(cert_pem, key_pem)
     }
 
     /// ECDSA-P256/SHA-256, DER-encoded - the form Sunshine/OpenSSL verifies.
@@ -109,23 +129,77 @@ impl ServerIdentity {
     }
 }
 
-fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+fn write_new(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    if let Err(e) = file.write_all(data) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn write_new_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     #[cfg(unix)]
-    {
-        use std::io::Write;
+    let opened = {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(path)?;
-        file.write_all(data)
-    }
+            .open(path)
+    };
     #[cfg(not(unix))]
-    {
-        std::fs::write(path, data)
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path);
+    let mut file = opened?;
+
+    // Restrict access to the key before writing any PEM bytes on Windows.
+    #[cfg(windows)]
+    if let Err(e) = restrict_windows_key_acl(path) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
     }
+
+    if let Err(e) = file.write_all(data) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn restrict_windows_key_acl(path: &std::path::Path) -> std::io::Result<()> {
+    use std::process::Command;
+    let user = std::env::var("USERNAME").map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "USERNAME is not set")
+    })?;
+    // Remove inherited ACEs and grant only the current user full control.
+    let output = Command::new("icacls")
+        .arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(format!("{user}:F"))
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "icacls failed to restrict key ACL: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The X.509 signatureValue of a cert (PEM or DER) - the bytes the pairing
@@ -255,6 +329,20 @@ mod tests {
         // A half-written pair is an error rather than silently regenerating.
         std::fs::remove_file(dir.join("key.pem")).unwrap();
         assert!(ServerIdentity::load_or_generate(&dir, "host").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_key_is_never_overwritten_by_a_partial_pair() {
+        let dir = temp_identity_dir("no-clobber");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("key.pem"), b"existing-key").unwrap();
+        assert!(ServerIdentity::load_or_generate(&dir, "host").is_err());
+        assert_eq!(
+            std::fs::read(dir.join("key.pem")).unwrap(),
+            b"existing-key"
+        );
+        assert!(!dir.join("cert.pem").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
