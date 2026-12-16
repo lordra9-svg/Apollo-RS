@@ -27,6 +27,18 @@ pub trait CaptureSource: Send {
     fn stop(&mut self);
 }
 
+/// Round a dimension down to even.
+///
+/// 4:2:0 chroma (NV12) and NVENC/VAAPI surface creation need even dimensions;
+/// odd client modes on the C++ host are rounded down the same way.
+pub fn even_dimension(value: u32) -> u32 {
+    if value > 1 {
+        value & !1
+    } else {
+        value
+    }
+}
+
 /// A moving gradient: cheap, deterministic, and visibly wrong if the pipeline
 /// drops or reorders frames.
 pub struct TestPattern {
@@ -39,8 +51,8 @@ pub struct TestPattern {
 impl TestPattern {
     pub fn new(width: u32, height: u32) -> Self {
         Self {
-            width,
-            height,
+            width: even_dimension(width),
+            height: even_dimension(height),
             frame_index: 0,
             started: false,
         }
@@ -85,5 +97,24 @@ impl CaptureSource for TestPattern {
 
     fn stop(&mut self) {
         self.started = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_dimensions_round_down_for_420() {
+        assert_eq!(even_dimension(1179), 1178);
+        assert_eq!(even_dimension(2190), 2190);
+        assert_eq!(even_dimension(1), 1);
+        assert_eq!(even_dimension(0), 0);
+
+        let mut pattern = TestPattern::new(2190, 1179);
+        pattern.start().unwrap();
+        let frame = pattern.next_frame().unwrap();
+        assert_eq!((frame.width, frame.height), (2190, 1178));
+        assert_eq!(frame.stride, 2190 * 4);
     }
 }

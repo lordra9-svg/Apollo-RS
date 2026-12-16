@@ -31,6 +31,14 @@ fn main() {
                 i += 1;
                 config.local_ip = argument(&args, i, "--local-ip");
             }
+            "--external-ip" => {
+                i += 1;
+                config.external_ip = argument(&args, i, "--external-ip");
+            }
+            "--identity-dir" => {
+                i += 1;
+                config.identity_dir = Some(argument(&args, i, "--identity-dir"));
+            }
             "--http-port" => {
                 i += 1;
                 config.http_port = numeric(&args, i, "--http-port");
@@ -53,6 +61,12 @@ fn main() {
             }
             "--vrr-low-latency" => {
                 config.vrr_low_latency = true;
+            }
+            "--vrr-frame-dedupe" => {
+                config.vrr_frame_dedupe = true;
+            }
+            "--disable-pairing" => {
+                config.enable_pairing = false;
             }
             "--hdr-dynamic-backend" => {
                 i += 1;
@@ -133,25 +147,55 @@ where
     }
 }
 
-fn help() {
-    println!(
-        "apollo-rs - Rust GameStream host\n\
-\n\
-usage: apollo-rs [options]\n\
-  --name <name>        hostname advertised to clients (default Apollo-RS)\n\
-  --pin <4 digits>     pairing PIN (default 1234)\n\
-  --bind <addr>        listen address (default 0.0.0.0)\n\
-  --local-ip <addr>    address advertised in serverinfo/RTSP\n\
-  --http-port <port>   default 47989\n\
-  --https-port <port>  default 47984\n\
+const HELP: &str = "\
+apollo-rs - Rust GameStream host
+
+usage: apollo-rs [options]
+  --name <name>        hostname advertised to clients (default Apollo-RS)
+  --pin <4 digits>     pairing PIN (default 1234)
+  --bind <addr>        listen address (default 0.0.0.0)
+  --local-ip <addr>    address advertised in serverinfo/RTSP
+  --external-ip <addr> public address advertised as ExternalIP (optional)
+  --identity-dir <dir> persist host cert.pem/key.pem across restarts
+  --http-port <port>   default 47989
+  --https-port <port>  default 47984
   --rtsp-port <port>   default 48010
-\
   --max-video-packet <bytes>   jumbo video packet offer (0 = off)
-\
   --video-send-buffer-kb <kib> video socket SO_SNDBUF (default 1024)
-\
   --vrr-low-latency    1 ms present-paced polling
-\
-  --hdr-dynamic-backend <auto|static|hdr10plus|nvidia_rtx>"
-    );
+  --vrr-frame-dedupe   hold an unchanged framebuffer up to 50 ms (opt-in)
+  --disable-pairing    reject new /pair requests (403)
+  --hdr-dynamic-backend <auto|static|hdr10plus|nvidia_rtx>
+";
+
+fn help() {
+    print!("{HELP}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_lists_every_parsed_option() {
+        for option in [
+            "--name",
+            "--pin",
+            "--bind",
+            "--local-ip",
+            "--external-ip",
+            "--identity-dir",
+            "--http-port",
+            "--https-port",
+            "--rtsp-port",
+            "--max-video-packet",
+            "--video-send-buffer-kb",
+            "--vrr-low-latency",
+            "--vrr-frame-dedupe",
+            "--disable-pairing",
+            "--hdr-dynamic-backend",
+        ] {
+            assert!(HELP.contains(option), "help is missing {option}");
+        }
+    }
 }

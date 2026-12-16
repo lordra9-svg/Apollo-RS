@@ -70,6 +70,9 @@ impl ClientCertVerifier for TrustedClientVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
+        // Deliberately ignore certificate expiry / not-yet-valid times, matching
+        // the C++ host's openssl_verify_cb: embedded clients may have wrong
+        // clocks, and GeForce Experience accepts them too.
         if self.trusted.contains(end_entity.as_ref()) {
             Ok(ClientCertVerified::assertion())
         } else {

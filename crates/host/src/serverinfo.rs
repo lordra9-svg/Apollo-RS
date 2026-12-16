@@ -8,8 +8,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 pub fn render(config: &Config, paired: bool, peer: Option<IpAddr>) -> String {
     let local_ip = advertised_local_ip(config, peer);
-    let max_packet = (config.max_video_packet.min(8192)) & !0xF;
-    let max_video_packet = if max_packet > 1400 {
+    let max_packet = crate::video_packet::configured(config.max_video_packet);
+    let max_video_packet = if max_packet != 0 {
         format!("  <MaxVideoPacket>{max_packet}</MaxVideoPacket>\n")
     } else {
         String::new()
@@ -27,11 +27,13 @@ pub fn render(config: &Config, paired: bool, peer: Option<IpAddr>) -> String {
   <MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>\n\
   <mac>00:00:00:00:00:00</mac>\n\
   <LocalIP>{local_ip}</LocalIP>\n\
+  <ExternalIP>{external_ip}</ExternalIP>\n\
   <ServerCodecModeSupport>1573633</ServerCodecModeSupport>\n\
 {max_video_packet}\
   <PairStatus>{pair_status}</PairStatus>\n\
   <currentgame>0</currentgame>\n\
-  <state>IDLE</state>\n\
+  <currentgameuuid></currentgameuuid>\n\
+  <state>SUNSHINE_SERVER_FREE</state>\n\
   <VideoCodec>HEVC</VideoCodec>\n\
 </root>\n",
         hostname = escape(&config.host_name),
@@ -41,6 +43,7 @@ pub fn render(config: &Config, paired: bool, peer: Option<IpAddr>) -> String {
         https_port = config.https_port,
         http_port = config.http_port,
         local_ip = escape(&local_ip),
+        external_ip = escape(&config.external_ip),
         max_video_packet = max_video_packet,
         pair_status = if paired { 1 } else { 0 },
     )
@@ -88,6 +91,26 @@ mod tests {
 
     fn config() -> Config {
         Config::default()
+    }
+
+    #[test]
+    fn reports_idle_state_like_the_cpp_host() {
+        let xml = render(&Config::default(), false, None);
+        assert!(xml.contains("<state>SUNSHINE_SERVER_FREE</state>"), "{xml}");
+        assert!(xml.contains("<currentgame>0</currentgame>"), "{xml}");
+        assert!(
+            xml.contains("<currentgameuuid></currentgameuuid>"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn advertises_external_ip_or_empty() {
+        let mut config = config();
+        assert!(render(&config, false, None).contains("<ExternalIP></ExternalIP>"));
+        config.external_ip = "203.0.113.7".to_string();
+        let xml = render(&config, false, None);
+        assert!(xml.contains("<ExternalIP>203.0.113.7</ExternalIP>"));
     }
 
     #[test]

@@ -20,7 +20,8 @@ impl Query {
         let mut map = BTreeMap::new();
         for pair in raw.split('&').filter(|s| !s.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            map.insert(percent_decode(k), percent_decode(v));
+            // SimpleWeb percent-decodes values only; field names stay literal.
+            map.insert(k.to_string(), percent_decode(v));
         }
         (path, Self { map })
     }
@@ -41,6 +42,10 @@ pub struct Request {
     pub query: Query,
     /// Peer address, when known; used for the CGNAT/IPv6 LocalIP rule.
     pub peer: Option<SocketAddr>,
+    /// True when the request arrived over the TLS listener, where the client
+    /// certificate was already verified. /serverinfo uses it for PairStatus,
+    /// matching the C++ host.
+    pub secure: bool,
 }
 
 pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Option<Request>> {
@@ -69,14 +74,22 @@ pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Option<Request>> {
         return Ok(None);
     };
     let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-    let (path, query) = Query::parse(&target);
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method.is_empty() || !target.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed request line",
+        ));
+    }
+    let method = method.to_string();
+    let (path, query) = Query::parse(target);
     Ok(Some(Request {
         method,
         path,
         query,
         peer: None,
+        secure: false,
     }))
 }
 
@@ -123,4 +136,47 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_decodes_percent_and_plus() {
+        let (path, query) = Query::parse("/pair?salt=A%2BB+C&empty&flag=");
+        assert_eq!(path, "/pair");
+        assert_eq!(query.get("salt"), Some("A+B C"));
+        assert_eq!(query.get("empty"), Some(""));
+        assert_eq!(query.get("flag"), Some(""));
+    }
+
+    #[test]
+    fn query_keys_stay_literal_like_simpleweb() {
+        let (_, query) = Query::parse("/pair?%75niqueid=x&uniqueid=y");
+        assert_eq!(query.get("%75niqueid"), Some("x"));
+        assert_eq!(query.get("uniqueid"), Some("y"));
+        assert_eq!(query.get("uniqu..."), None);
+    }
+
+    #[test]
+    fn read_request_parses_and_rejects_malformed_lines() {
+        let mut ok = io::Cursor::new(b"GET /serverinfo?x=1 HTTP/1.1\r\nHost: h\r\n\r\n".to_vec());
+        let request = read_request(&mut ok).unwrap().unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/serverinfo");
+        assert_eq!(request.query.get("x"), Some("1"));
+
+        let mut bad = io::Cursor::new(b"GARBAGE\r\n\r\n".to_vec());
+        let error = read_request(&mut bad).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn write_response_sets_content_length() {
+        let mut out = Vec::new();
+        write_response(&mut out, 200, "OK", "text/xml", "<root/>").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 7\r\n"));
+    }
 }

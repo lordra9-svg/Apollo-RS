@@ -186,13 +186,22 @@ pub fn capture_candidates(vendor: GpuVendor) -> Vec<&'static str> {
 
 pub fn format_matrix(info: &GpuInfo) -> String {
     let mut out = String::new();
-    let _ = write!(
-        out,
-        "GPU: {} ({}, driver {})",
-        info.name,
-        info.vendor.as_str(),
-        info.driver
-    );
+    // Match the C++ host: an unnamed GPU is "unknown" and an empty driver is omitted
+    // instead of printing "driver )".
+    let name = if info.name.is_empty() {
+        "unknown"
+    } else {
+        info.name.as_str()
+    };
+    out.push_str("GPU: ");
+    out.push_str(name);
+    out.push_str(" (");
+    out.push_str(info.vendor.as_str());
+    if !info.driver.is_empty() {
+        out.push_str(", driver ");
+        out.push_str(&info.driver);
+    }
+    out.push(')');
     let _ = write!(
         out,
         "\n  encoder candidates: {}",
@@ -230,6 +239,32 @@ mod tests {
             assert_eq!(encoder_candidates(GpuVendor::Amd)[0], "amdvce");
             assert_eq!(encoder_candidates(GpuVendor::Intel)[0], "quicksync");
         }
+    }
+
+    #[test]
+    fn format_matrix_matches_the_host_layout() {
+        let info = GpuInfo {
+            vendor: GpuVendor::Amd,
+            name: "Radeon".to_string(),
+            driver: "amdgpu".to_string(),
+        };
+        let text = format_matrix(&info);
+        assert!(
+            text.starts_with("GPU: Radeon (amd, driver amdgpu)\n  encoder candidates: "),
+            "{text}"
+        );
+        assert!(text.contains("\n  capture candidates: "));
+
+        let stub = GpuInfo {
+            vendor: GpuVendor::Unknown,
+            name: String::new(),
+            driver: String::new(),
+        };
+        let text = format_matrix(&stub);
+        assert!(
+            text.starts_with("GPU: unknown (unknown)\n  encoder candidates: "),
+            "{text}"
+        );
     }
 
     #[test]
