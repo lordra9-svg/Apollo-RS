@@ -569,6 +569,67 @@ mod tests {
     }
 
     #[test]
+    fn trickling_client_is_cut_off_by_absolute_deadline() {
+        use std::sync::mpsc;
+
+        let host = Host::new(Config::default()).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let mut client = client;
+        let writer = std::thread::spawn(move || {
+            let request = b"GET /serverinfo HTTP/1.1\r\nHost: h\r\nX-Trickle: ";
+            let mut index = 0usize;
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                let byte = request[index % request.len()];
+                if client.write_all(&[byte]).is_err() {
+                    break;
+                }
+                index += 1;
+                let _ = started_tx.send(());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        // Wait for the first trickled byte before starting the absolute deadline.
+        started_rx.recv().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let permit = ConnectionPermit::try_acquire(&connections, 1).unwrap();
+        let deadline = Deadline::from_now(Duration::from_millis(150));
+        let started = Instant::now();
+        let worker = std::thread::spawn(move || {
+            let _permit = permit;
+            handle_http(server, deadline, &host)
+        });
+
+        let result = worker.join().unwrap();
+        let elapsed = started.elapsed();
+        let _ = stop_tx.send(());
+        writer.join().unwrap();
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "deadline fired too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "deadline took too long: {elapsed:?}"
+        );
+        assert!(
+            ConnectionPermit::try_acquire(&connections, 1).is_some(),
+            "connection permit was not released after deadline"
+        );
+    }
+
+    #[test]
     fn deadline_remaining_is_absolute_and_expires() {
         let start = Instant::now();
         let deadline = Deadline {
