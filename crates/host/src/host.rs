@@ -2,11 +2,11 @@
 //! The host: owns config + pairing state + the app catalog and serves the
 //! GameStream control endpoints over HTTP (47989) and mTLS HTTPS (47984).
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::ServerConfig;
 
@@ -116,31 +116,28 @@ impl Host {
     /// Serve on already-bound listeners (tests bind :0 to avoid port clashes).
     pub fn serve_with_listeners(self, http: TcpListener, https: TcpListener) -> Result<(), String> {
         let state = Arc::new(self);
-        let connections = Arc::new(AtomicUsize::new(0));
         let http_state = Arc::clone(&state);
-        let http_connections = Arc::clone(&connections);
+        let http_connections = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new()
             .name("apollo-http-accept".to_string())
             .spawn(move || {
                 for stream in http.incoming() {
                     match stream {
                         Ok(stream) => {
-                            let Some(permit) =
-                                ConnectionPermit::try_acquire(&http_connections, MAX_CONNECTIONS)
-                            else {
+                            let Some(permit) = ConnectionPermit::try_acquire(
+                                &http_connections,
+                                MAX_HTTP_CONNECTIONS,
+                            ) else {
                                 tracing::warn!("http connection limit reached; dropping peer");
                                 continue;
                             };
-                            if let Err(e) = configure_socket(&stream) {
-                                tracing::warn!("http socket setup: {e}");
-                                continue;
-                            }
+                            let deadline = Deadline::from_now(CONNECTION_DEADLINE);
                             let state = Arc::clone(&http_state);
                             if let Err(e) = std::thread::Builder::new()
                                 .name("apollo-http".to_string())
                                 .spawn(move || {
                                     let _permit = permit;
-                                    if let Err(e) = handle_http(stream, &state) {
+                                    if let Err(e) = handle_http(stream, deadline, &state) {
                                         tracing::debug!("http connection: {e}");
                                     }
                                 })
@@ -156,25 +153,24 @@ impl Host {
 
         let tls: Arc<ServerConfig> =
             crate::tls::server_config(state.pairing.identity(), Arc::clone(&state.trusted))?;
+        let https_connections = Arc::new(AtomicUsize::new(0));
         for stream in https.incoming() {
             match stream {
                 Ok(stream) => {
-                    let Some(permit) = ConnectionPermit::try_acquire(&connections, MAX_CONNECTIONS)
+                    let Some(permit) =
+                        ConnectionPermit::try_acquire(&https_connections, MAX_HTTPS_CONNECTIONS)
                     else {
                         tracing::warn!("https connection limit reached; dropping peer");
                         continue;
                     };
-                    if let Err(e) = configure_socket(&stream) {
-                        tracing::warn!("https socket setup: {e}");
-                        continue;
-                    }
+                    let deadline = Deadline::from_now(CONNECTION_DEADLINE);
                     let state = Arc::clone(&state);
                     let tls = Arc::clone(&tls);
                     if let Err(e) = std::thread::Builder::new()
                         .name("apollo-https".to_string())
                         .spawn(move || {
                             let _permit = permit;
-                            if let Err(e) = handle_https(stream, tls, &state) {
+                            if let Err(e) = handle_https(stream, deadline, tls, &state) {
                                 tracing::debug!("https connection: {e}");
                             }
                         })
@@ -189,13 +185,84 @@ impl Host {
     }
 }
 
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_CONNECTIONS: usize = 128;
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(10);
+/// The platform socket timeout APIs reject zero/near-zero durations; clamp to
+/// 1 ms so an almost-expired deadline becomes an immediate timed-out read.
+const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
+/// Plain HTTP and HTTPS get independent budgets so unauthenticated HTTP
+/// traffic cannot starve established mTLS clients.
+const MAX_HTTP_CONNECTIONS: usize = 64;
+const MAX_HTTPS_CONNECTIONS: usize = 128;
 
-fn configure_socket(stream: &TcpStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
-    stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
-    Ok(())
+fn deadline_exceeded() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "connection deadline exceeded")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    at: Instant,
+}
+
+impl Deadline {
+    fn from_now(timeout: Duration) -> Self {
+        Self {
+            at: Instant::now() + timeout,
+        }
+    }
+
+    fn remaining_at(&self, now: Instant) -> Option<Duration> {
+        self.at
+            .checked_duration_since(now)
+            .filter(|remaining| !remaining.is_zero())
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        self.remaining_at(Instant::now())
+            .ok_or_else(deadline_exceeded)
+    }
+}
+
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Deadline,
+}
+
+impl DeadlineStream {
+    fn new(stream: TcpStream, deadline: Deadline) -> Self {
+        Self { stream, deadline }
+    }
+
+    fn timeout_for_next_op(&self) -> io::Result<Duration> {
+        let remaining = self.deadline.remaining()?;
+        Ok(remaining.max(MIN_SOCKET_TIMEOUT))
+    }
+}
+
+fn map_timeout(err: io::Error) -> io::Error {
+    match err.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => deadline_exceeded(),
+        _ => err,
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let timeout = self.timeout_for_next_op()?;
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.read(buf).map_err(map_timeout)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let timeout = self.timeout_for_next_op()?;
+        self.stream.set_write_timeout(Some(timeout))?;
+        self.stream.write(buf).map_err(map_timeout)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 struct ConnectionPermit(Arc<AtomicUsize>);
@@ -226,8 +293,9 @@ impl Drop for ConnectionPermit {
     }
 }
 
-fn handle_http(mut stream: TcpStream, state: &Host) -> io::Result<()> {
+fn handle_http(stream: TcpStream, deadline: Deadline, state: &Host) -> io::Result<()> {
     let peer = stream.peer_addr().ok();
+    let mut stream = DeadlineStream::new(stream, deadline);
     let Some(mut request) = http::read_request(&mut stream)? else {
         return Ok(());
     };
@@ -242,11 +310,16 @@ fn handle_http(mut stream: TcpStream, state: &Host) -> io::Result<()> {
     )
 }
 
-fn handle_https(stream: TcpStream, config: Arc<ServerConfig>, state: &Host) -> io::Result<()> {
+fn handle_https(
+    stream: TcpStream,
+    deadline: Deadline,
+    config: Arc<ServerConfig>,
+    state: &Host,
+) -> io::Result<()> {
     let peer = stream.peer_addr().ok();
     let connection =
         rustls::ServerConnection::new(config).map_err(|e| io::Error::other(e.to_string()))?;
-    let mut tls = rustls::StreamOwned::new(connection, stream);
+    let mut tls = rustls::StreamOwned::new(connection, DeadlineStream::new(stream, deadline));
     let Some(mut request) = http::read_request(&mut tls)? else {
         return Ok(());
     };
@@ -479,16 +552,42 @@ mod tests {
     }
 
     #[test]
-    fn connection_permits_are_bounded_and_released() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let first = ConnectionPermit::try_acquire(&counter, 2).unwrap();
-        let second = ConnectionPermit::try_acquire(&counter, 2).unwrap();
-        assert!(ConnectionPermit::try_acquire(&counter, 2).is_none());
+    fn connection_permits_are_bounded_and_isolated_per_listener() {
+        let http = Arc::new(AtomicUsize::new(0));
+        let https = Arc::new(AtomicUsize::new(0));
+        let first = ConnectionPermit::try_acquire(&http, 1).unwrap();
+        assert!(ConnectionPermit::try_acquire(&http, 1).is_none());
+        // Exhausting the plain-HTTP budget must not consume HTTPS capacity.
+        let second = ConnectionPermit::try_acquire(&https, 1).unwrap();
+        assert!(ConnectionPermit::try_acquire(&https, 1).is_none());
         drop(first);
-        let third = ConnectionPermit::try_acquire(&counter, 2).unwrap();
+        let third = ConnectionPermit::try_acquire(&http, 1).unwrap();
         drop(second);
         drop(third);
-        assert_eq!(counter.load(Ordering::Acquire), 0);
+        assert_eq!(http.load(Ordering::Acquire), 0);
+        assert_eq!(https.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn deadline_remaining_is_absolute_and_expires() {
+        let start = Instant::now();
+        let deadline = Deadline {
+            at: start + Duration::from_secs(10),
+        };
+        assert_eq!(deadline.remaining_at(start), Some(Duration::from_secs(10)));
+        assert_eq!(
+            deadline.remaining_at(start + Duration::from_secs(9)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(deadline.remaining_at(start + Duration::from_secs(10)), None);
+        assert_eq!(deadline.remaining_at(start + Duration::from_secs(11)), None);
+
+        let expired = Deadline { at: start };
+        assert_eq!(
+            expired.remaining().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(deadline.remaining().is_ok());
     }
 
     #[test]
