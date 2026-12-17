@@ -51,21 +51,25 @@ pub struct Request {
 pub fn read_request<R: Read>(reader: &mut R) -> io::Result<Option<Request>> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
+    let mut scan_from = 0usize;
     loop {
         let n = reader.read(&mut chunk)?;
         if n == 0 {
             return Ok(None);
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
         if buf.len() > 64 * 1024 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "request too large",
             ));
         }
+        // Only scan the bytes added by this read plus the 3-byte overlap needed
+        // to catch a terminator split across reads.
+        if buf[scan_from..].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        scan_from = buf.len().saturating_sub(3);
     }
 
     let text = String::from_utf8_lossy(&buf);
@@ -169,6 +173,47 @@ mod tests {
 
         let mut bad = io::Cursor::new(b"GARBAGE\r\n\r\n".to_vec());
         let error = read_request(&mut bad).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    struct ChunkReader {
+        data: Vec<u8>,
+        pos: usize,
+        chunk: usize,
+    }
+
+    impl Read for ChunkReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = self.data.len() - self.pos;
+            if remaining == 0 {
+                return Ok(0);
+            }
+            let n = remaining.min(self.chunk).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_request_handles_header_split_across_reads() {
+        let data = b"GET /pair?uniqueid=abc HTTP/1.1\r\nHost: h\r\n\r\n".to_vec();
+        let mut reader = ChunkReader {
+            data,
+            pos: 0,
+            chunk: 1,
+        };
+        let request = read_request(&mut reader).unwrap().unwrap();
+        assert_eq!(request.path, "/pair");
+        assert_eq!(request.query.get("uniqueid"), Some("abc"));
+    }
+
+    #[test]
+    fn read_request_rejects_oversized_request() {
+        let mut data = vec![b'A'; 64 * 1024 + 1];
+        data.extend_from_slice(b"\r\n\r\n");
+        let mut reader = io::Cursor::new(data);
+        let error = read_request(&mut reader).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 

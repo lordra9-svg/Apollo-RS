@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use starfire_protocol::hex;
 use starfire_protocol::pairing::crypto::{
@@ -36,6 +37,13 @@ enum PairFailure {
     Mismatch,
 }
 
+/// Limits on unauthenticated pairing state so a peer cannot exhaust memory.
+pub const MAX_PENDING_SESSIONS: usize = 64;
+pub const MAX_UNIQUEID_LEN: usize = 256;
+pub const MAX_CLIENT_CERT_LEN: usize = 16 * 1024;
+/// In-progress pairing sessions older than this are pruned before reuse.
+pub const SESSION_TTL: Duration = Duration::from_secs(300);
+
 struct Session {
     client_cert: Vec<u8>,
     key: [u8; 16],
@@ -43,6 +51,13 @@ struct Session {
     server_challenge: [u8; 16],
     client_hash: Vec<u8>,
     phase: Phase,
+    created: Instant,
+}
+
+impl Session {
+    fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created) >= SESSION_TTL
+    }
 }
 
 /// Client certs trusted after a completed pairing. Shared with the TLS layer,
@@ -169,6 +184,9 @@ impl PairingState {
         let Some(unique_id) = query.get("uniqueid") else {
             return PairReply::fail("Missing uniqueid parameter");
         };
+        if unique_id.len() > MAX_UNIQUEID_LEN {
+            return PairReply::fail("uniqueid too long");
+        }
         let unique_id = unique_id.to_string();
 
         if let Some(phrase) = query.get("phrase") {
@@ -177,7 +195,9 @@ impl PairingState {
                     // C++ emplace keeps an existing in-progress session, so a
                     // second getservercert hits its phase check and fails.
                     let duplicate = {
+                        let now = Instant::now();
                         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                        sessions.retain(|_, session| !session.is_expired(now));
                         sessions.remove(&unique_id).is_some()
                     };
                     if duplicate {
@@ -195,7 +215,9 @@ impl PairingState {
             }
         }
 
+        let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|_, session| !session.is_expired(now));
         let Some(session) = sessions.get_mut(&unique_id) else {
             return PairReply::fail("Invalid uniqueid");
         };
@@ -245,8 +267,12 @@ impl PairingState {
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&salt_bytes);
 
-        let client_cert = match query.get("clientcert").map(hex::decode) {
-            Some(Ok(bytes)) if !bytes.is_empty() => bytes,
+        let client_cert_hex = match query.get("clientcert") {
+            Some(hex_cert) if hex_cert.len() <= MAX_CLIENT_CERT_LEN * 2 => hex_cert,
+            _ => return PairReply::fail("Invalid client certificate"),
+        };
+        let client_cert = match hex::decode(client_cert_hex) {
+            Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_CLIENT_CERT_LEN => bytes,
             _ => return PairReply::fail("Invalid client certificate"),
         };
 
@@ -260,20 +286,26 @@ impl PairingState {
             Err(e) => return PairReply::fail(format!("RNG: {e}")),
         };
 
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                unique_id.to_string(),
-                Session {
-                    client_cert,
-                    key,
-                    server_secret,
-                    server_challenge,
-                    client_hash: Vec::new(),
-                    phase: Phase::GetServerCert,
-                },
-            );
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        // Prune stale entries first so an abandoned session does not block a
+        // legitimate pairing, then refuse new sessions at the hard cap.
+        sessions.retain(|_, session| !session.is_expired(now));
+        if sessions.len() >= MAX_PENDING_SESSIONS {
+            return PairReply::fail_with(503, "Too many pending pairing sessions");
+        }
+        sessions.insert(
+            unique_id.to_string(),
+            Session {
+                client_cert,
+                key,
+                server_secret,
+                server_challenge,
+                client_hash: Vec::new(),
+                phase: Phase::GetServerCert,
+                created: now,
+            },
+        );
 
         let mut fields = BTreeMap::new();
         fields.insert("paired".to_string(), "1".to_string());
