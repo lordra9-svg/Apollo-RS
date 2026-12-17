@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use apollo_host::http::{Query, Request};
 use apollo_host::identity::{cert_der, ServerIdentity};
-use apollo_host::pairing::{PairingState, TrustedCerts};
+use apollo_host::pairing::{
+    PairingState, TrustedCerts, MAX_CLIENT_CERT_LEN, MAX_PENDING_SESSIONS, MAX_UNIQUEID_LEN,
+};
 use apollo_host::{Config, Host};
 
 use starfire_protocol::hex;
@@ -200,6 +202,61 @@ fn unknown_pair_subrequest_is_404_and_keeps_session() {
     q.insert("uniqueid", &client.unique_id);
     q.insert("clientchallenge", &hex::encode_upper(&encrypted));
     assert_eq!(state.handle(&q).status_code, 200);
+}
+
+#[test]
+fn rejects_oversized_uniqueid_and_client_cert() {
+    let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+    let trusted = Arc::new(TrustedCerts::default());
+    let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+    let client = ClientIdentity::generate("oversized-inputs").unwrap();
+    let salt = random_bytes::<16>().unwrap();
+
+    let mut q = Query::default();
+    q.insert("uniqueid", &"x".repeat(MAX_UNIQUEID_LEN + 1));
+    q.insert("phrase", "getservercert");
+    q.insert("salt", &hex::encode_upper(&salt));
+    q.insert("clientcert", &hex::encode_upper(client.cert_pem.as_bytes()));
+    assert_eq!(state.handle(&q).status_code, 400);
+
+    let mut q = Query::default();
+    q.insert("uniqueid", &client.unique_id);
+    q.insert("phrase", "getservercert");
+    q.insert("salt", &hex::encode_upper(&salt));
+    q.insert("clientcert", &"AB".repeat(MAX_CLIENT_CERT_LEN + 1));
+    assert_eq!(state.handle(&q).status_code, 400);
+}
+
+#[test]
+fn bounds_pending_pairing_sessions() {
+    let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+    let trusted = Arc::new(TrustedCerts::default());
+    let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+    let client = ClientIdentity::generate("session-cap").unwrap();
+    let salt = random_bytes::<16>().unwrap();
+    let cert_hex = hex::encode_upper(client.cert_pem.as_bytes());
+
+    for i in 0..MAX_PENDING_SESSIONS {
+        let unique_id = format!("cap-{i}");
+        let mut q = Query::default();
+        q.insert("uniqueid", &unique_id);
+        q.insert("phrase", "getservercert");
+        q.insert("salt", &hex::encode_upper(&salt));
+        q.insert("clientcert", &cert_hex);
+        assert_eq!(state.handle(&q).status_code, 200, "session {i}");
+    }
+
+    let mut q = Query::default();
+    q.insert("uniqueid", "cap-overflow");
+    q.insert("phrase", "getservercert");
+    q.insert("salt", &hex::encode_upper(&salt));
+    q.insert("clientcert", &cert_hex);
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 503);
+    assert_eq!(
+        reply.status_message.as_deref(),
+        Some("Too many pending pairing sessions")
+    );
 }
 
 #[test]

@@ -4,7 +4,9 @@
 
 use std::io;
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls::ServerConfig;
 
@@ -114,40 +116,113 @@ impl Host {
     /// Serve on already-bound listeners (tests bind :0 to avoid port clashes).
     pub fn serve_with_listeners(self, http: TcpListener, https: TcpListener) -> Result<(), String> {
         let state = Arc::new(self);
+        let connections = Arc::new(AtomicUsize::new(0));
         let http_state = Arc::clone(&state);
-        std::thread::spawn(move || {
-            for stream in http.incoming() {
-                match stream {
-                    Ok(stream) => {
-                        let state = Arc::clone(&http_state);
-                        std::thread::spawn(move || {
-                            if let Err(e) = handle_http(stream, &state) {
-                                tracing::debug!("http connection: {e}");
+        let http_connections = Arc::clone(&connections);
+        std::thread::Builder::new()
+            .name("apollo-http-accept".to_string())
+            .spawn(move || {
+                for stream in http.incoming() {
+                    match stream {
+                        Ok(stream) => {
+                            let Some(permit) =
+                                ConnectionPermit::try_acquire(&http_connections, MAX_CONNECTIONS)
+                            else {
+                                tracing::warn!("http connection limit reached; dropping peer");
+                                continue;
+                            };
+                            if let Err(e) = configure_socket(&stream) {
+                                tracing::warn!("http socket setup: {e}");
+                                continue;
                             }
-                        });
+                            let state = Arc::clone(&http_state);
+                            if let Err(e) = std::thread::Builder::new()
+                                .name("apollo-http".to_string())
+                                .spawn(move || {
+                                    let _permit = permit;
+                                    if let Err(e) = handle_http(stream, &state) {
+                                        tracing::debug!("http connection: {e}");
+                                    }
+                                })
+                            {
+                                tracing::warn!("http worker spawn: {e}");
+                            }
+                        }
+                        Err(e) => tracing::warn!("http accept: {e}"),
                     }
-                    Err(e) => tracing::warn!("http accept: {e}"),
                 }
-            }
-        });
+            })
+            .map_err(|e| format!("spawn HTTP accept thread: {e}"))?;
 
         let tls: Arc<ServerConfig> =
             crate::tls::server_config(state.pairing.identity(), Arc::clone(&state.trusted))?;
         for stream in https.incoming() {
             match stream {
                 Ok(stream) => {
+                    let Some(permit) = ConnectionPermit::try_acquire(&connections, MAX_CONNECTIONS)
+                    else {
+                        tracing::warn!("https connection limit reached; dropping peer");
+                        continue;
+                    };
+                    if let Err(e) = configure_socket(&stream) {
+                        tracing::warn!("https socket setup: {e}");
+                        continue;
+                    }
                     let state = Arc::clone(&state);
                     let tls = Arc::clone(&tls);
-                    std::thread::spawn(move || {
-                        if let Err(e) = handle_https(stream, tls, &state) {
-                            tracing::debug!("https connection: {e}");
-                        }
-                    });
+                    if let Err(e) = std::thread::Builder::new()
+                        .name("apollo-https".to_string())
+                        .spawn(move || {
+                            let _permit = permit;
+                            if let Err(e) = handle_https(stream, tls, &state) {
+                                tracing::debug!("https connection: {e}");
+                            }
+                        })
+                    {
+                        tracing::warn!("https worker spawn: {e}");
+                    }
                 }
                 Err(e) => tracing::warn!("https accept: {e}"),
             }
         }
         Ok(())
+    }
+}
+
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONNECTIONS: usize = 128;
+
+fn configure_socket(stream: &TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
+    Ok(())
+}
+
+struct ConnectionPermit(Arc<AtomicUsize>);
+
+impl ConnectionPermit {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -401,6 +476,19 @@ mod tests {
         assert_eq!(reason(403), "Forbidden");
         assert_eq!(reason(404), "Not Found");
         assert_eq!(reason(405), "Method Not Allowed");
+    }
+
+    #[test]
+    fn connection_permits_are_bounded_and_released() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let first = ConnectionPermit::try_acquire(&counter, 2).unwrap();
+        let second = ConnectionPermit::try_acquire(&counter, 2).unwrap();
+        assert!(ConnectionPermit::try_acquire(&counter, 2).is_none());
+        drop(first);
+        let third = ConnectionPermit::try_acquire(&counter, 2).unwrap();
+        drop(second);
+        drop(third);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 
     #[test]

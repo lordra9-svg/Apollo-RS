@@ -208,6 +208,14 @@ fn current_user_sid_string() -> std::io::Result<String> {
         unsafe { CloseHandle(token) };
         return Err(error);
     }
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "token user information buffer too small",
+        );
+        unsafe { CloseHandle(token) };
+        return Err(error);
+    }
     let mut buffer = vec![0u8; needed as usize];
     if unsafe {
         GetTokenInformation(
@@ -223,7 +231,21 @@ fn current_user_sid_string() -> std::io::Result<String> {
         unsafe { CloseHandle(token) };
         return Err(error);
     }
-    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    if buffer.len() < std::mem::size_of::<TOKEN_USER>()
+        || (needed as usize) < std::mem::size_of::<TOKEN_USER>()
+    {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "token user information buffer too small",
+        );
+        unsafe { CloseHandle(token) };
+        return Err(error);
+    }
+    // The buffer is a byte Vec, which is not guaranteed to have TOKEN_USER
+    // alignment, so copy the struct out with read_unaligned rather than
+    // dereferencing a potentially misaligned pointer.
+    let user = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<TOKEN_USER>()) };
+    let sid = user.User.Sid;
     let mut sid_string_ptr = std::ptr::null_mut();
     if unsafe { ConvertSidToStringSidW(sid, &mut sid_string_ptr) } == 0 {
         let error = std::io::Error::last_os_error();
