@@ -295,11 +295,24 @@ impl PairingState {
 
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        // Prune stale entries first so an abandoned session does not block a
-        // legitimate pairing, then refuse new sessions at the hard cap.
+        // Prune stale entries first so an abandoned session does not occupy a
+        // slot. If the table is still full, evict the oldest-created session
+        // (with a deterministic uniqueid tie-break) instead of refusing a new
+        // attempt, keeping the table hard-bounded at MAX_PENDING_SESSIONS.
         sessions.retain(|_, session| !session.is_expired(now));
         if sessions.len() >= MAX_PENDING_SESSIONS {
-            return PairReply::fail_with(503, "Too many pending pairing sessions");
+            let oldest = sessions
+                .iter()
+                .min_by(|(id_a, a), (id_b, b)| {
+                    a.created.cmp(&b.created).then_with(|| id_a.cmp(id_b))
+                })
+                .map(|(id, _)| id.clone());
+            if let Some(oldest_id) = oldest {
+                sessions.remove(&oldest_id);
+            }
+            if sessions.len() >= MAX_PENDING_SESSIONS {
+                return PairReply::fail_with(503, "Too many pending pairing sessions");
+            }
         }
         sessions.insert(
             unique_id.to_string(),

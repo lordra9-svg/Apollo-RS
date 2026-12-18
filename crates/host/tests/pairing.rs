@@ -343,35 +343,56 @@ fn rejects_invalid_server_challenge_response_lengths() {
 }
 
 #[test]
-fn bounds_pending_pairing_sessions() {
+fn bounds_pending_pairing_sessions_evicts_oldest() {
     let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
     let trusted = Arc::new(TrustedCerts::default());
     let state = PairingState::new("1234", identity, Arc::clone(&trusted));
     let client = ClientIdentity::generate("session-cap").unwrap();
     let salt = random_bytes::<16>().unwrap();
-    let cert_hex = hex::encode_upper(client.cert_pem.as_bytes());
+    let key = pin_key(&salt, "1234");
+    let encrypted_challenge =
+        hex::encode_upper(&aes_ecb_encrypt(&key, &random_bytes::<16>().unwrap()));
 
     for i in 0..MAX_PENDING_SESSIONS {
         let unique_id = format!("cap-{i}");
-        let mut q = Query::default();
-        q.insert("uniqueid", &unique_id);
-        q.insert("phrase", "getservercert");
-        q.insert("salt", &hex::encode_upper(&salt));
-        q.insert("clientcert", &cert_hex);
-        assert_eq!(state.handle(&q).status_code, 200, "session {i}");
+        assert_eq!(
+            get_server_cert(&state, &unique_id, &salt, &client.cert_pem).status_code,
+            200,
+            "session {i}"
+        );
     }
 
+    // Table is full: a legitimate new attempt evicts the oldest session instead
+    // of being refused with 503.
+    let reply = get_server_cert(&state, "cap-overflow", &salt, &client.cert_pem);
+    assert_eq!(reply.status_code, 200, "{reply:?}");
+
+    // cap-0 was the oldest-created session, so it was evicted; newer sessions
+    // and the overflow attempt remain usable.
     let mut q = Query::default();
-    q.insert("uniqueid", "cap-overflow");
-    q.insert("phrase", "getservercert");
-    q.insert("salt", &hex::encode_upper(&salt));
-    q.insert("clientcert", &cert_hex);
+    q.insert("uniqueid", "cap-0");
+    q.insert("clientchallenge", &encrypted_challenge);
     let reply = state.handle(&q);
-    assert_eq!(reply.status_code, 503);
-    assert_eq!(
-        reply.status_message.as_deref(),
-        Some("Too many pending pairing sessions")
-    );
+    assert_eq!(reply.status_code, 400, "{reply:?}");
+    assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
+
+    for unique_id in ["cap-1", "cap-overflow"] {
+        let mut q = Query::default();
+        q.insert("uniqueid", unique_id);
+        q.insert("clientchallenge", &encrypted_challenge);
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 200, "{unique_id}: {reply:?}");
+    }
+
+    // The hard bound still holds: another new attempt evicts the next oldest.
+    let reply = get_server_cert(&state, "cap-overflow-2", &salt, &client.cert_pem);
+    assert_eq!(reply.status_code, 200, "{reply:?}");
+    let mut q = Query::default();
+    q.insert("uniqueid", "cap-1");
+    q.insert("serverchallengeresp", &hex::encode_upper(&[0u8; 32]));
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 400, "{reply:?}");
+    assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
 }
 
 #[test]
