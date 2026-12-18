@@ -44,6 +44,13 @@ pub const MAX_CLIENT_CERT_LEN: usize = 16 * 1024;
 /// In-progress pairing sessions older than this are pruned before reuse.
 pub const SESSION_TTL: Duration = Duration::from_secs(300);
 
+/// clientchallenge carries one AES-128 block.
+const CLIENT_CHALLENGE_LEN: usize = 16;
+/// serverchallengeresp carries the encrypted SHA-256 client commitment.
+const SERVER_CHALLENGE_RESP_LEN: usize = 32;
+/// The pairing challenge hash is SHA-256.
+const PAIRING_HASH_LEN: usize = 32;
+
 struct Session {
     client_cert: Vec<u8>,
     key: [u8; 16],
@@ -328,7 +335,17 @@ impl PairingState {
         }
         let challenge =
             hex::decode(challenge_hex).map_err(|e| PairFailure::BadRequest(e.to_string()))?;
+        if challenge.len() != CLIENT_CHALLENGE_LEN {
+            return Err(PairFailure::BadRequest(
+                "Invalid clientchallenge length".to_string(),
+            ));
+        }
         let decrypted = aes_ecb_decrypt(&session.key, &challenge);
+        if decrypted.len() != CLIENT_CHALLENGE_LEN {
+            return Err(PairFailure::BadRequest(
+                "Invalid clientchallenge length".to_string(),
+            ));
+        }
 
         let mut data = decrypted;
         data.extend_from_slice(&self.identity.cert_signature);
@@ -362,7 +379,17 @@ impl PairingState {
         }
         let response =
             hex::decode(response_hex).map_err(|e| PairFailure::BadRequest(e.to_string()))?;
-        session.client_hash = aes_ecb_decrypt(&session.key, &response);
+        if response.len() != SERVER_CHALLENGE_RESP_LEN {
+            return Err(PairFailure::BadRequest(
+                "Invalid serverchallengeresp length".to_string(),
+            ));
+        }
+        let client_hash = aes_ecb_decrypt(&session.key, &response);
+        if client_hash.len() != PAIRING_HASH_LEN {
+            return Err(PairFailure::BadRequest(
+                "Invalid serverchallengeresp length".to_string(),
+            ));
+        }
 
         let signature = self
             .identity
@@ -371,6 +398,7 @@ impl PairingState {
         let mut pairing_secret = session.server_secret.to_vec();
         pairing_secret.extend_from_slice(&signature);
 
+        session.client_hash = client_hash;
         session.phase = Phase::ServerChallengeResp;
 
         let mut fields = BTreeMap::new();
@@ -397,6 +425,11 @@ impl PairingState {
         if blob.len() <= 16 {
             return Err(PairFailure::BadRequest(
                 "Client pairing secret too short".to_string(),
+            ));
+        }
+        if session.client_hash.len() != PAIRING_HASH_LEN {
+            return Err(PairFailure::BadRequest(
+                "Invalid client challenge response".to_string(),
             ));
         }
         let (secret, signature) = blob.split_at(16);
