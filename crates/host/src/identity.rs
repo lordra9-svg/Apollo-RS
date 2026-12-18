@@ -29,12 +29,23 @@ pub enum IdentityError {
 
 /// A host identity: the PEM cert/key pair, the cert's DER, and the X.509
 /// signatureValue bytes that feed the pairing hash chain.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerIdentity {
     pub cert_pem: String,
     pub key_pem: String,
     pub cert_der: Vec<u8>,
     pub cert_signature: Vec<u8>,
+}
+
+impl std::fmt::Debug for ServerIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerIdentity")
+            .field("cert_pem", &self.cert_pem)
+            .field("key_pem", &"<redacted>")
+            .field("cert_der", &self.cert_der)
+            .field("cert_signature", &self.cert_signature)
+            .finish()
+    }
 }
 
 impl ServerIdentity {
@@ -434,6 +445,16 @@ pub fn verify_cert_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_private_key() {
+        let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let debug = format!("{identity:?}");
+        assert!(debug.contains("ServerIdentity"));
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&identity.key_pem));
+        assert!(!debug.contains("PRIVATE KEY"));
+    }
 
     #[test]
     fn generated_identity_signs_and_verifies() {

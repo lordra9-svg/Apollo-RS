@@ -5,7 +5,7 @@
 use starfire_protocol::hex;
 use starfire_protocol::pairing::crypto::random_bytes;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Name advertised in /serverinfo.
     pub host_name: String,
@@ -39,6 +39,31 @@ pub struct Config {
     /// Directory holding the persisted host cert.pem/key.pem. None = generate
     /// an ephemeral identity per process, like before.
     pub identity_dir: Option<String>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("host_name", &self.host_name)
+            .field("bind", &self.bind)
+            .field("local_ip", &self.local_ip)
+            .field("external_ip", &self.external_ip)
+            .field("http_port", &self.http_port)
+            .field("https_port", &self.https_port)
+            .field("rtsp_port", &self.rtsp_port)
+            .field("pin", &"<redacted>")
+            .field("enable_pairing", &self.enable_pairing)
+            .field("app_version", &self.app_version)
+            .field("gfe_version", &self.gfe_version)
+            .field("server_unique_id", &self.server_unique_id)
+            .field("max_video_packet", &self.max_video_packet)
+            .field("video_send_buffer_kb", &self.video_send_buffer_kb)
+            .field("vrr_low_latency", &self.vrr_low_latency)
+            .field("vrr_frame_dedupe", &self.vrr_frame_dedupe)
+            .field("hdr_dynamic_backend", &self.hdr_dynamic_backend)
+            .field("identity_dir", &self.identity_dir)
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -96,6 +121,18 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_pin() {
+        let config = Config {
+            pin: "9876".to_string(),
+            ..Config::default()
+        };
+        let debug = format!("{config:?}");
+        assert!(debug.contains("Config"));
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("\"9876\""));
+    }
 
     #[test]
     fn defaults_match_documented_values() {
