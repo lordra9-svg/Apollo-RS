@@ -343,7 +343,7 @@ fn rejects_invalid_server_challenge_response_lengths() {
 }
 
 #[test]
-fn bounds_pending_pairing_sessions_evicts_oldest() {
+fn bounds_pending_pairing_sessions_evicts_oldest_unstarted() {
     let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
     let trusted = Arc::new(TrustedCerts::default());
     let state = PairingState::new("1234", identity, Arc::clone(&trusted));
@@ -354,7 +354,7 @@ fn bounds_pending_pairing_sessions_evicts_oldest() {
         hex::encode_upper(&aes_ecb_encrypt(&key, &random_bytes::<16>().unwrap()));
 
     for i in 0..MAX_PENDING_SESSIONS {
-        let unique_id = format!("cap-{i}");
+        let unique_id = format!("cap-{i:02}");
         assert_eq!(
             get_server_cert(&state, &unique_id, &salt, &client.cert_pem).status_code,
             200,
@@ -362,37 +362,104 @@ fn bounds_pending_pairing_sessions_evicts_oldest() {
         );
     }
 
-    // Table is full: a legitimate new attempt evicts the oldest session instead
-    // of being refused with 503.
+    // Progress cap-00 so it must not be evicted; oldest unstarted is cap-01.
+    let mut q = Query::default();
+    q.insert("uniqueid", "cap-00");
+    q.insert("clientchallenge", &encrypted_challenge);
+    assert_eq!(state.handle(&q).status_code, 200);
+
+    // Table is full: a legitimate new attempt evicts the oldest unstarted
+    // GetServerCert session (cap-01), not progressed sessions.
     let reply = get_server_cert(&state, "cap-overflow", &salt, &client.cert_pem);
     assert_eq!(reply.status_code, 200, "{reply:?}");
 
-    // cap-0 was the oldest-created session, so it was evicted; newer sessions
-    // and the overflow attempt remain usable.
     let mut q = Query::default();
-    q.insert("uniqueid", "cap-0");
+    q.insert("uniqueid", "cap-01");
     q.insert("clientchallenge", &encrypted_challenge);
     let reply = state.handle(&q);
     assert_eq!(reply.status_code, 400, "{reply:?}");
     assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
 
-    for unique_id in ["cap-1", "cap-overflow"] {
+    // A second admission at capacity evicts the next oldest unstarted
+    // session (cap-02), still leaving progressed cap-00 alone.
+    let reply = get_server_cert(&state, "cap-overflow-2", &salt, &client.cert_pem);
+    assert_eq!(reply.status_code, 200, "{reply:?}");
+    let mut q = Query::default();
+    q.insert("uniqueid", "cap-02");
+    q.insert("clientchallenge", &encrypted_challenge);
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 400, "{reply:?}");
+    assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
+
+    // Progressed cap-00 survived both evictions and can continue the ladder.
+    let mut q = Query::default();
+    q.insert("uniqueid", "cap-00");
+    q.insert("serverchallengeresp", &hex::encode_upper(&[0u8; 32]));
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 200, "{reply:?}");
+    assert!(reply.fields.contains_key("pairingsecret"));
+
+    // Newer unstarted sessions and both overflow attempts remain usable.
+    for unique_id in ["cap-63", "cap-overflow", "cap-overflow-2"] {
         let mut q = Query::default();
         q.insert("uniqueid", unique_id);
         q.insert("clientchallenge", &encrypted_challenge);
         let reply = state.handle(&q);
         assert_eq!(reply.status_code, 200, "{unique_id}: {reply:?}");
     }
+}
 
-    // The hard bound still holds: another new attempt evicts the next oldest.
-    let reply = get_server_cert(&state, "cap-overflow-2", &salt, &client.cert_pem);
-    assert_eq!(reply.status_code, 200, "{reply:?}");
+#[test]
+fn full_progressed_pairing_sessions_refuse_new_admission() {
+    let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+    let trusted = Arc::new(TrustedCerts::default());
+    let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+    let client = ClientIdentity::generate("session-cap-progressed").unwrap();
+    let salt = random_bytes::<16>().unwrap();
+    let key = pin_key(&salt, "1234");
+    let encrypted_challenge =
+        hex::encode_upper(&aes_ecb_encrypt(&key, &random_bytes::<16>().unwrap()));
+
+    for i in 0..MAX_PENDING_SESSIONS {
+        let unique_id = format!("cap-{i:02}");
+        assert_eq!(
+            get_server_cert(&state, &unique_id, &salt, &client.cert_pem).status_code,
+            200,
+            "session {i}"
+        );
+        let mut q = Query::default();
+        q.insert("uniqueid", &unique_id);
+        q.insert("clientchallenge", &encrypted_challenge);
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 200, "challenge {i}: {reply:?}");
+    }
+
+    // Every slot holds a progressed handshake, so admission must refuse
+    // without evicting any live session.
+    let reply = get_server_cert(&state, "cap-overflow", &salt, &client.cert_pem);
+    assert_eq!(reply.status_code, 503, "{reply:?}");
+    assert_eq!(
+        reply.status_message.as_deref(),
+        Some("Too many pending pairing sessions")
+    );
+
     let mut q = Query::default();
-    q.insert("uniqueid", "cap-1");
-    q.insert("serverchallengeresp", &hex::encode_upper(&[0u8; 32]));
+    q.insert("uniqueid", "cap-overflow");
+    q.insert("clientchallenge", &encrypted_challenge);
     let reply = state.handle(&q);
     assert_eq!(reply.status_code, 400, "{reply:?}");
     assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
+
+    // All existing progressed sessions remain usable.
+    for i in 0..MAX_PENDING_SESSIONS {
+        let unique_id = format!("cap-{i:02}");
+        let mut q = Query::default();
+        q.insert("uniqueid", &unique_id);
+        q.insert("serverchallengeresp", &hex::encode_upper(&[0u8; 32]));
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 200, "{unique_id}: {reply:?}");
+        assert!(reply.fields.contains_key("pairingsecret"), "{unique_id}");
+    }
 }
 
 #[test]

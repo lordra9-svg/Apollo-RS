@@ -296,18 +296,23 @@ impl PairingState {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         // Prune stale entries first so an abandoned session does not occupy a
-        // slot. If the table is still full, evict the oldest-created session
-        // (with a deterministic uniqueid tie-break) instead of refusing a new
-        // attempt, keeping the table hard-bounded at MAX_PENDING_SESSIONS.
+        // slot. A concurrent duplicate must be rejected before any eviction,
+        // and at capacity only unstarted GetServerCert sessions may be
+        // displaced; progressed handshakes are preserved and the table stays
+        // hard-bounded at MAX_PENDING_SESSIONS.
         sessions.retain(|_, session| !session.is_expired(now));
+        if sessions.contains_key(unique_id) {
+            return PairReply::fail("Out of order call to getservercert");
+        }
         if sessions.len() >= MAX_PENDING_SESSIONS {
-            let oldest = sessions
+            let oldest_unstarted = sessions
                 .iter()
+                .filter(|(_, session)| session.phase == Phase::GetServerCert)
                 .min_by(|(id_a, a), (id_b, b)| {
                     a.created.cmp(&b.created).then_with(|| id_a.cmp(id_b))
                 })
                 .map(|(id, _)| id.clone());
-            if let Some(oldest_id) = oldest {
+            if let Some(oldest_id) = oldest_unstarted {
                 sessions.remove(&oldest_id);
             }
             if sessions.len() >= MAX_PENDING_SESSIONS {
@@ -481,4 +486,57 @@ fn xml_escape(input: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get_server_cert_query(unique_id: &str, salt: &[u8; 16], cert_hex: &str) -> Query {
+        let mut query = Query::default();
+        query.insert("uniqueid", unique_id);
+        query.insert("phrase", "getservercert");
+        query.insert("salt", &hex::encode_upper(salt));
+        query.insert("clientcert", cert_hex);
+        query
+    }
+
+    #[test]
+    fn duplicate_get_server_cert_at_capacity_does_not_evict() {
+        let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let trusted = Arc::new(TrustedCerts::default());
+        let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+        let salt = [7u8; 16];
+        let cert_hex = hex::encode_upper(b"client-cert");
+
+        for i in 0..MAX_PENDING_SESSIONS {
+            let unique_id = format!("cap-{i:02}");
+            let query = get_server_cert_query(&unique_id, &salt, &cert_hex);
+            let reply = state.get_server_cert(&unique_id, &query);
+            assert_eq!(reply.status_code, 200, "session {i}");
+        }
+
+        // Simulate a concurrent duplicate that passed handle()'s earlier
+        // sequential check: get_server_cert must reject it before evicting.
+        let query = get_server_cert_query("cap-00", &salt, &cert_hex);
+        let reply = state.get_server_cert("cap-00", &query);
+        assert_eq!(reply.status_code, 400, "{reply:?}");
+        assert_eq!(
+            reply.status_message.as_deref(),
+            Some("Out of order call to getservercert")
+        );
+
+        // The duplicate's existing session and other unstarted sessions remain.
+        let key = pin_key(&salt, "1234");
+        let encrypted_challenge =
+            hex::encode_upper(&aes_ecb_encrypt(&key, &random_bytes::<16>().unwrap()));
+        let last_id = format!("cap-{:02}", MAX_PENDING_SESSIONS - 1);
+        for unique_id in ["cap-00", "cap-01", last_id.as_str()] {
+            let mut query = Query::default();
+            query.insert("uniqueid", unique_id);
+            query.insert("clientchallenge", &encrypted_challenge);
+            let reply = state.handle(&query);
+            assert_eq!(reply.status_code, 200, "{unique_id}: {reply:?}");
+        }
+    }
 }
