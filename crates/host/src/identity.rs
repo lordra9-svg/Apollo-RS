@@ -727,13 +727,19 @@ mod tests {
         let first = ServerIdentity::generate("apollo-rs-test-first").unwrap();
         let second = ServerIdentity::generate("apollo-rs-test-second").unwrap();
         let third = ServerIdentity::generate("apollo-rs-test-third").unwrap();
-        let second_crlf = second.cert_pem.replace('\n', "\r\n");
-        let third_cr = third.cert_pem.replace('\n', "\r");
-        let chain = format!("{}{}{}", first.cert_pem, second_crlf, third_cr);
+        let to_lf = |pem: &str| pem.replace("\r\n", "\n").replace('\r', "\n");
+        let first_lf = to_lf(&first.cert_pem);
+        let second_lf = to_lf(&second.cert_pem);
+        let third_lf = to_lf(&third.cert_pem);
+        let second_crlf = second_lf.replace('\n', "\r\n");
+        let third_cr = third_lf.replace('\n', "\r");
+        let chain = format!("{first_lf}{second_crlf}{third_cr}");
         let loaded = ServerIdentity::from_pem(chain.clone(), first.key_pem.clone()).unwrap();
         assert_eq!(loaded.cert_pem, chain);
+        assert!(loaded.cert_pem.contains("-----BEGIN CERTIFICATE-----\n"));
         assert!(loaded.cert_pem.contains("\r\n"));
         assert!(loaded.cert_pem.contains('\r'));
+        assert!(!loaded.cert_pem.contains("\r\r\n"));
         assert_eq!(loaded.cert_der, first.cert_der);
         assert_eq!(loaded.cert_signature, first.cert_signature);
     }
