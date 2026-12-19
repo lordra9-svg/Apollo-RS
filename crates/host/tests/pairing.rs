@@ -7,7 +7,8 @@ use std::sync::Arc;
 use apollo_host::http::{Query, Request};
 use apollo_host::identity::{cert_der, ServerIdentity};
 use apollo_host::pairing::{
-    PairingState, TrustedCerts, MAX_CLIENT_CERT_LEN, MAX_PENDING_SESSIONS, MAX_UNIQUEID_LEN,
+    PairReply, PairingState, TrustedCerts, MAX_CLIENT_CERT_LEN, MAX_PENDING_SESSIONS,
+    MAX_UNIQUEID_LEN,
 };
 use apollo_host::{Config, Host};
 
@@ -16,6 +17,20 @@ use starfire_protocol::pairing::crypto::{
     aes_ecb_decrypt, aes_ecb_encrypt, pin_key, random_bytes, sha256,
 };
 use starfire_protocol::pairing::ClientIdentity;
+
+fn get_server_cert(
+    state: &PairingState,
+    unique_id: &str,
+    salt: &[u8; 16],
+    client_cert_pem: &str,
+) -> PairReply {
+    let mut q = Query::default();
+    q.insert("uniqueid", unique_id);
+    q.insert("phrase", "getservercert");
+    q.insert("salt", &hex::encode_upper(salt));
+    q.insert("clientcert", &hex::encode_upper(client_cert_pem.as_bytes()));
+    state.handle(&q)
+}
 
 #[test]
 fn full_pairing_ladder() {
@@ -162,13 +177,16 @@ fn duplicate_getservercert_is_out_of_order() {
         Some("Out of order call to getservercert")
     );
 
-    // The failed duplicate drops the session, so the ladder cannot continue.
+    // The duplicate is rejected without dropping the live session, so the
+    // original handshake can proceed to clientchallenge.
+    let key = pin_key(&salt, "1234");
+    let encrypted = aes_ecb_encrypt(&key, &random_bytes::<16>().unwrap());
     let mut q = Query::default();
     q.insert("uniqueid", &client.unique_id);
-    q.insert("clientchallenge", "00");
+    q.insert("clientchallenge", &hex::encode_upper(&encrypted));
     let reply = state.handle(&q);
-    assert_eq!(reply.status_code, 400, "{:?}", reply);
-    assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
+    assert_eq!(reply.status_code, 200, "{:?}", reply);
+    assert!(reply.fields.contains_key("challengeresponse"));
 }
 
 #[test]
@@ -228,35 +246,225 @@ fn rejects_oversized_uniqueid_and_client_cert() {
 }
 
 #[test]
-fn bounds_pending_pairing_sessions() {
+fn rejects_invalid_client_challenge_lengths() {
+    let cases = [
+        ("empty", String::new()),
+        ("odd-hex", "0".to_string()),
+        ("malformed", "zz".to_string()),
+        ("truncated", hex::encode_upper(&[0u8; 15])),
+        ("oversized", hex::encode_upper(&[0u8; 17])),
+    ];
+    for (name, challenge) in cases {
+        let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let trusted = Arc::new(TrustedCerts::default());
+        let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+        let client = ClientIdentity::generate(name).unwrap();
+        let salt = random_bytes::<16>().unwrap();
+        assert_eq!(
+            get_server_cert(&state, &client.unique_id, &salt, &client.cert_pem).status_code,
+            200,
+            "{name}"
+        );
+
+        let mut q = Query::default();
+        q.insert("uniqueid", &client.unique_id);
+        q.insert("clientchallenge", &challenge);
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 400, "{name}: {reply:?}");
+        assert_eq!(reply.fields.get("paired").map(String::as_str), Some("0"));
+        assert!(!reply.fields.contains_key("challengeresponse"), "{name}");
+
+        // The failed challenge drops the session instead of leaving partial state.
+        let mut q = Query::default();
+        q.insert("uniqueid", &client.unique_id);
+        q.insert("clientchallenge", &hex::encode_upper(&[0u8; 16]));
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 400, "{name}: {reply:?}");
+        assert_eq!(
+            reply.status_message.as_deref(),
+            Some("Invalid uniqueid"),
+            "{name}"
+        );
+        assert!(!state.is_paired(&client.unique_id));
+    }
+}
+
+#[test]
+fn rejects_invalid_server_challenge_response_lengths() {
+    let cases = [
+        ("empty", String::new()),
+        ("odd-hex", "0".to_string()),
+        ("malformed", "zz".to_string()),
+        ("truncated-block", hex::encode_upper(&[0u8; 16])),
+        ("truncated", hex::encode_upper(&[0u8; 31])),
+        ("oversized", hex::encode_upper(&[0u8; 33])),
+        ("oversized-multiblock", hex::encode_upper(&[0u8; 48])),
+    ];
+    for (name, response) in cases {
+        let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let trusted = Arc::new(TrustedCerts::default());
+        let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+        let client = ClientIdentity::generate(name).unwrap();
+        let salt = random_bytes::<16>().unwrap();
+        let key = pin_key(&salt, "1234");
+        assert_eq!(
+            get_server_cert(&state, &client.unique_id, &salt, &client.cert_pem).status_code,
+            200,
+            "{name}"
+        );
+
+        let encrypted_challenge =
+            hex::encode_upper(&aes_ecb_encrypt(&key, &random_bytes::<16>().unwrap()));
+        let mut q = Query::default();
+        q.insert("uniqueid", &client.unique_id);
+        q.insert("clientchallenge", &encrypted_challenge);
+        assert_eq!(state.handle(&q).status_code, 200, "{name}");
+
+        let mut q = Query::default();
+        q.insert("uniqueid", &client.unique_id);
+        q.insert("serverchallengeresp", &response);
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 400, "{name}: {reply:?}");
+        assert_eq!(reply.fields.get("paired").map(String::as_str), Some("0"));
+        assert!(!reply.fields.contains_key("pairingsecret"), "{name}");
+
+        // The failed response drops the session, so a later valid-shaped
+        // response cannot advance or reveal the pairing secret.
+        let mut q = Query::default();
+        q.insert("uniqueid", &client.unique_id);
+        q.insert("serverchallengeresp", &hex::encode_upper(&[0u8; 32]));
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 400, "{name}: {reply:?}");
+        assert_eq!(
+            reply.status_message.as_deref(),
+            Some("Invalid uniqueid"),
+            "{name}"
+        );
+        assert!(!reply.fields.contains_key("pairingsecret"), "{name}");
+        assert!(!state.is_paired(&client.unique_id));
+    }
+}
+
+#[test]
+fn bounds_pending_pairing_sessions_refuses_new_admission() {
     let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
     let trusted = Arc::new(TrustedCerts::default());
     let state = PairingState::new("1234", identity, Arc::clone(&trusted));
     let client = ClientIdentity::generate("session-cap").unwrap();
     let salt = random_bytes::<16>().unwrap();
-    let cert_hex = hex::encode_upper(client.cert_pem.as_bytes());
+    let key = pin_key(&salt, "1234");
+    let encrypted_challenge =
+        hex::encode_upper(&aes_ecb_encrypt(&key, &random_bytes::<16>().unwrap()));
 
     for i in 0..MAX_PENDING_SESSIONS {
-        let unique_id = format!("cap-{i}");
-        let mut q = Query::default();
-        q.insert("uniqueid", &unique_id);
-        q.insert("phrase", "getservercert");
-        q.insert("salt", &hex::encode_upper(&salt));
-        q.insert("clientcert", &cert_hex);
-        assert_eq!(state.handle(&q).status_code, 200, "session {i}");
+        let unique_id = format!("cap-{i:02}");
+        assert_eq!(
+            get_server_cert(&state, &unique_id, &salt, &client.cert_pem).status_code,
+            200,
+            "session {i}"
+        );
     }
 
+    // Progress cap-00 so the full table includes a live progressed handshake.
     let mut q = Query::default();
-    q.insert("uniqueid", "cap-overflow");
-    q.insert("phrase", "getservercert");
-    q.insert("salt", &hex::encode_upper(&salt));
-    q.insert("clientcert", &cert_hex);
+    q.insert("uniqueid", "cap-00");
+    q.insert("clientchallenge", &encrypted_challenge);
+    assert_eq!(state.handle(&q).status_code, 200);
+
+    // Table is full: new admissions are refused without evicting any session.
+    for unique_id in ["cap-overflow", "cap-overflow-2"] {
+        let reply = get_server_cert(&state, unique_id, &salt, &client.cert_pem);
+        assert_eq!(reply.status_code, 503, "{unique_id}: {reply:?}");
+        assert_eq!(
+            reply.status_message.as_deref(),
+            Some("Too many pending pairing sessions"),
+            "{unique_id}"
+        );
+    }
+
+    // Refused attempts were not admitted.
+    for unique_id in ["cap-overflow", "cap-overflow-2"] {
+        let mut q = Query::default();
+        q.insert("uniqueid", unique_id);
+        q.insert("clientchallenge", &encrypted_challenge);
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 400, "{unique_id}: {reply:?}");
+        assert_eq!(
+            reply.status_message.as_deref(),
+            Some("Invalid uniqueid"),
+            "{unique_id}"
+        );
+    }
+
+    // Progressed cap-00 was preserved and can continue the ladder.
+    let mut q = Query::default();
+    q.insert("uniqueid", "cap-00");
+    q.insert("serverchallengeresp", &hex::encode_upper(&[0u8; 32]));
     let reply = state.handle(&q);
-    assert_eq!(reply.status_code, 503);
+    assert_eq!(reply.status_code, 200, "{reply:?}");
+    assert!(reply.fields.contains_key("pairingsecret"));
+
+    // Existing unstarted sessions were preserved too.
+    for unique_id in ["cap-01", "cap-63"] {
+        let mut q = Query::default();
+        q.insert("uniqueid", unique_id);
+        q.insert("clientchallenge", &encrypted_challenge);
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 200, "{unique_id}: {reply:?}");
+    }
+}
+
+#[test]
+fn full_progressed_pairing_sessions_refuse_new_admission() {
+    let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+    let trusted = Arc::new(TrustedCerts::default());
+    let state = PairingState::new("1234", identity, Arc::clone(&trusted));
+    let client = ClientIdentity::generate("session-cap-progressed").unwrap();
+    let salt = random_bytes::<16>().unwrap();
+    let key = pin_key(&salt, "1234");
+    let encrypted_challenge =
+        hex::encode_upper(&aes_ecb_encrypt(&key, &random_bytes::<16>().unwrap()));
+
+    for i in 0..MAX_PENDING_SESSIONS {
+        let unique_id = format!("cap-{i:02}");
+        assert_eq!(
+            get_server_cert(&state, &unique_id, &salt, &client.cert_pem).status_code,
+            200,
+            "session {i}"
+        );
+        let mut q = Query::default();
+        q.insert("uniqueid", &unique_id);
+        q.insert("clientchallenge", &encrypted_challenge);
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 200, "challenge {i}: {reply:?}");
+    }
+
+    // Every slot holds a progressed handshake, so admission must refuse
+    // without removing any live session.
+    let reply = get_server_cert(&state, "cap-overflow", &salt, &client.cert_pem);
+    assert_eq!(reply.status_code, 503, "{reply:?}");
     assert_eq!(
         reply.status_message.as_deref(),
         Some("Too many pending pairing sessions")
     );
+
+    let mut q = Query::default();
+    q.insert("uniqueid", "cap-overflow");
+    q.insert("clientchallenge", &encrypted_challenge);
+    let reply = state.handle(&q);
+    assert_eq!(reply.status_code, 400, "{reply:?}");
+    assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
+
+    // All existing progressed sessions remain usable.
+    for i in 0..MAX_PENDING_SESSIONS {
+        let unique_id = format!("cap-{i:02}");
+        let mut q = Query::default();
+        q.insert("uniqueid", &unique_id);
+        q.insert("serverchallengeresp", &hex::encode_upper(&[0u8; 32]));
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 200, "{unique_id}: {reply:?}");
+        assert!(reply.fields.contains_key("pairingsecret"), "{unique_id}");
+    }
 }
 
 #[test]
