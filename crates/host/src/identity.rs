@@ -74,6 +74,7 @@ impl ServerIdentity {
 
     /// Build an identity from an existing PEM cert/key pair.
     pub fn from_pem(cert_pem: String, key_pem: String) -> Result<Self, IdentityError> {
+        let cert_pem = certificate_pem_blocks_only(&cert_pem)?;
         let der = cert_der(cert_pem.as_bytes())?;
         let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der)
             .map_err(|e| IdentityError::Cert(e.to_string()))?;
@@ -138,6 +139,54 @@ impl ServerIdentity {
         let sig: Signature = key.sign(msg);
         Ok(sig.to_der().as_bytes().to_vec())
     }
+}
+
+/// Keep only CERTIFICATE PEM blocks so cert_pem cannot retain appended
+/// private-key or other non-certificate blocks. Lines outside CERTIFICATE
+/// blocks (comments, extra blocks) are discarded; malformed certificate blocks
+/// are rejected.
+fn certificate_pem_blocks_only(cert_pem: &str) -> Result<String, IdentityError> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+
+    let mut out = String::with_capacity(cert_pem.len());
+    let mut current: Option<String> = None;
+    let mut saw_certificate = false;
+
+    for line in cert_pem.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+        if trimmed == BEGIN {
+            if current.is_some() {
+                return Err(IdentityError::Cert(
+                    "nested CERTIFICATE PEM block".to_string(),
+                ));
+            }
+            current = Some(line.to_string());
+        } else if trimmed == END {
+            let Some(mut block) = current.take() else {
+                return Err(IdentityError::Cert(
+                    "unexpected END CERTIFICATE line".to_string(),
+                ));
+            };
+            block.push_str(line);
+            saw_certificate = true;
+            out.push_str(&block);
+        } else if let Some(block) = current.as_mut() {
+            block.push_str(line);
+        }
+    }
+
+    if current.is_some() {
+        return Err(IdentityError::Cert(
+            "unterminated CERTIFICATE PEM block".to_string(),
+        ));
+    }
+    if !saw_certificate {
+        return Err(IdentityError::Cert(
+            "certificate PEM contains no CERTIFICATE block".to_string(),
+        ));
+    }
+    Ok(out)
 }
 
 fn write_new(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
@@ -454,6 +503,47 @@ mod tests {
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains(&identity.key_pem));
         assert!(!debug.contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn from_pem_keeps_certificate_only_and_redacts_stored_key() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let loaded =
+            ServerIdentity::from_pem(generated.cert_pem.clone(), generated.key_pem.clone())
+                .unwrap();
+        assert_eq!(loaded.cert_pem, generated.cert_pem);
+        assert_eq!(loaded.key_pem, generated.key_pem);
+        assert_eq!(loaded.cert_der, generated.cert_der);
+        assert_eq!(loaded.cert_signature, generated.cert_signature);
+        let debug = format!("{loaded:?}");
+        assert!(!debug.contains(&generated.key_pem));
+        assert!(!debug.contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn from_pem_strips_private_key_blocks_from_cert_pem() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let mixed_cert_pem = format!("{}{}", generated.cert_pem, generated.key_pem);
+
+        let loaded =
+            ServerIdentity::from_pem(mixed_cert_pem.clone(), generated.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, generated.cert_pem);
+        assert_eq!(loaded.key_pem, generated.key_pem);
+        assert!(!loaded.cert_pem.contains("PRIVATE KEY"));
+        let debug = format!("{loaded:?}");
+        assert!(!debug.contains(&generated.key_pem));
+        assert!(!debug.contains("PRIVATE KEY"));
+
+        let dir = temp_identity_dir("mixed-cert-pem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cert.pem"), &mixed_cert_pem).unwrap();
+        std::fs::write(dir.join("key.pem"), &generated.key_pem).unwrap();
+        let loaded = ServerIdentity::load_or_generate(&dir, "host").unwrap();
+        assert_eq!(loaded.cert_pem, generated.cert_pem);
+        assert!(!loaded.cert_pem.contains("PRIVATE KEY"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(ServerIdentity::from_pem(generated.key_pem.clone(), generated.key_pem).is_err());
     }
 
     #[test]
