@@ -141,11 +141,40 @@ impl ServerIdentity {
     }
 }
 
-/// Validate one CERTIFICATE PEM block: decode its base64 and parse the X.509
-/// DER content.
+const CERTIFICATE_PEM_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const CERTIFICATE_PEM_END: &str = "-----END CERTIFICATE-----";
+
+/// Normalize delimiter lines to column zero for validation while leaving the
+/// rest of the block untouched.
+fn with_plain_delimiters(block: &str) -> String {
+    let mut normalized = String::with_capacity(block.len());
+    for line in block.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+        if trimmed == CERTIFICATE_PEM_BEGIN || trimmed == CERTIFICATE_PEM_END {
+            normalized.push_str(trimmed);
+            if line.ends_with("\r\n") {
+                normalized.push_str("\r\n");
+            } else if line.ends_with('\n') {
+                normalized.push('\n');
+            }
+        } else {
+            normalized.push_str(line);
+        }
+    }
+    normalized
+}
+
+/// Validate one CERTIFICATE PEM block: reject trailing framing/data, decode
+/// base64, and parse the X.509 DER content.
 fn validate_certificate_pem_block(block: &str) -> Result<(), IdentityError> {
-    let (_, pem) = x509_parser::pem::parse_x509_pem(block.as_bytes())
+    let normalized = with_plain_delimiters(block);
+    let (rest, pem) = x509_parser::pem::parse_x509_pem(normalized.as_bytes())
         .map_err(|e| IdentityError::Cert(format!("invalid certificate PEM block: {e}")))?;
+    if !rest.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Err(IdentityError::Cert(
+            "trailing data after certificate PEM block".to_string(),
+        ));
+    }
     if pem.label != "CERTIFICATE" {
         return Err(IdentityError::Cert(format!(
             "unexpected PEM block label {:?}",
@@ -167,23 +196,20 @@ fn validate_certificate_pem_block(block: &str) -> Result<(), IdentityError> {
 /// blocks (comments, extra blocks) are discarded; malformed certificate blocks
 /// are rejected before being appended.
 fn certificate_pem_blocks_only(cert_pem: &str) -> Result<String, IdentityError> {
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
-
     let mut out = String::with_capacity(cert_pem.len());
     let mut current: Option<String> = None;
     let mut saw_certificate = false;
 
     for line in cert_pem.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(['\r', '\n']).trim();
-        if trimmed == BEGIN {
+        if trimmed == CERTIFICATE_PEM_BEGIN {
             if current.is_some() {
                 return Err(IdentityError::Cert(
                     "nested CERTIFICATE PEM block".to_string(),
                 ));
             }
             current = Some(line.to_string());
-        } else if trimmed == END {
+        } else if trimmed == CERTIFICATE_PEM_END {
             let Some(mut block) = current.take() else {
                 return Err(IdentityError::Cert(
                     "unexpected END CERTIFICATE line".to_string(),
@@ -597,6 +623,41 @@ mod tests {
                 "bad certificate body {bad_body:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn from_pem_preserves_raw_indented_certificate_block() {
+        let first = ServerIdentity::generate("apollo-rs-test-first").unwrap();
+        let second = ServerIdentity::generate("apollo-rs-test-second").unwrap();
+        let indented_second = second
+            .cert_pem
+            .replacen(CERTIFICATE_PEM_BEGIN, "  -----BEGIN CERTIFICATE-----", 1)
+            .replacen(CERTIFICATE_PEM_END, "  -----END CERTIFICATE-----", 1);
+        let chain = format!("{}{}", first.cert_pem, indented_second);
+        let loaded = ServerIdentity::from_pem(chain.clone(), first.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, chain);
+        assert!(loaded.cert_pem.contains("  -----BEGIN CERTIFICATE-----"));
+        assert_eq!(loaded.cert_der, first.cert_der);
+        assert_eq!(loaded.cert_signature, first.cert_signature);
+    }
+
+    #[test]
+    fn from_pem_rejects_malformed_certificate_footer_and_trailing_pem() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let cert_prefix = generated
+            .cert_pem
+            .split(CERTIFICATE_PEM_END)
+            .next()
+            .unwrap();
+        let malformed = format!(
+            "{cert_prefix}{CERTIFICATE_PEM_END}suffix\n{}\n{CERTIFICATE_PEM_END}\n",
+            generated.key_pem
+        );
+        let result = ServerIdentity::from_pem(malformed, generated.key_pem.clone());
+        assert!(
+            matches!(result, Err(IdentityError::Cert(_))),
+            "malformed certificate footer should be rejected"
+        );
     }
 
     #[test]
