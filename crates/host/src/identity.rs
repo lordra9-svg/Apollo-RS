@@ -132,6 +132,12 @@ impl ServerIdentity {
         Self::from_pem(cert_pem, key_pem)
     }
 
+    /// Parser-friendly PEM copy (LF endings, plain delimiters, normalized body
+    /// whitespace) for consumers such as rustls that require unindented markers.
+    pub(crate) fn normalized_cert_pem(&self) -> String {
+        normalize_pem_for_parser(&self.cert_pem)
+    }
+
     /// ECDSA-P256/SHA-256, DER-encoded - the form Sunshine/OpenSSL verifies.
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, IdentityError> {
         let key = SigningKey::from_pkcs8_pem(&self.key_pem)
