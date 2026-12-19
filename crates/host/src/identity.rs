@@ -144,21 +144,55 @@ impl ServerIdentity {
 const CERTIFICATE_PEM_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
 const CERTIFICATE_PEM_END: &str = "-----END CERTIFICATE-----";
 
-/// Normalize delimiter lines to column zero for validation while leaving the
-/// rest of the block untouched.
-fn with_plain_delimiters(block: &str) -> String {
-    let mut normalized = String::with_capacity(block.len());
-    for line in block.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+/// Split PEM text on CR, LF, or CRLF boundaries while retaining each line's
+/// original terminator bytes.
+fn split_pem_lines(input: &str) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                lines.push(&input[start..i]);
+                start = i;
+            }
+            b'\n' => {
+                i += 1;
+                lines.push(&input[start..i]);
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < input.len() {
+        lines.push(&input[start..]);
+    }
+    lines
+}
+
+/// Build a parser copy with LF line endings, plain CERTIFICATE delimiters,
+/// and ASCII whitespace removed from body lines. The TLS PEM reader ignores
+/// ASCII whitespace inside base64 body lines but requires unindented markers.
+fn normalize_pem_for_parser(pem: &str) -> String {
+    let mut normalized = String::with_capacity(pem.len());
+    for line in split_pem_lines(pem) {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let had_eol = content.len() != line.len();
+        let trimmed = content.trim();
         if trimmed == CERTIFICATE_PEM_BEGIN || trimmed == CERTIFICATE_PEM_END {
             normalized.push_str(trimmed);
-            if line.ends_with("\r\n") {
-                normalized.push_str("\r\n");
-            } else if line.ends_with('\n') {
-                normalized.push('\n');
-            }
+        } else if trimmed.starts_with("-----BEGIN ") || trimmed.starts_with("-----END ") {
+            normalized.push_str(trimmed);
         } else {
-            normalized.push_str(line);
+            normalized.extend(content.chars().filter(|ch| !ch.is_ascii_whitespace()));
+        }
+        if had_eol {
+            normalized.push('\n');
         }
     }
     normalized
@@ -167,7 +201,7 @@ fn with_plain_delimiters(block: &str) -> String {
 /// Validate one CERTIFICATE PEM block: reject trailing framing/data, decode
 /// base64, and parse the X.509 DER content.
 fn validate_certificate_pem_block(block: &str) -> Result<(), IdentityError> {
-    let normalized = with_plain_delimiters(block);
+    let normalized = normalize_pem_for_parser(block);
     let (rest, pem) = x509_parser::pem::parse_x509_pem(normalized.as_bytes())
         .map_err(|e| IdentityError::Cert(format!("invalid certificate PEM block: {e}")))?;
     if !rest.iter().all(|byte| byte.is_ascii_whitespace()) {
@@ -200,7 +234,7 @@ fn certificate_pem_blocks_only(cert_pem: &str) -> Result<String, IdentityError> 
     let mut current: Option<String> = None;
     let mut saw_certificate = false;
 
-    for line in cert_pem.split_inclusive('\n') {
+    for line in split_pem_lines(cert_pem) {
         let trimmed = line.trim_end_matches(['\r', '\n']).trim();
         if trimmed == CERTIFICATE_PEM_BEGIN {
             if current.is_some() {
@@ -490,10 +524,13 @@ pub fn cert_signature(cert_bytes: &[u8]) -> Result<Vec<u8>, IdentityError> {
 
 /// PEM -> DER (or pass DER through).
 pub fn cert_der(cert_bytes: &[u8]) -> Result<Vec<u8>, IdentityError> {
-    match x509_parser::pem::parse_x509_pem(cert_bytes) {
-        Ok((_, pem)) => Ok(pem.contents),
-        Err(_) => Ok(cert_bytes.to_vec()),
+    if let Ok(text) = std::str::from_utf8(cert_bytes) {
+        let normalized = normalize_pem_for_parser(text);
+        if let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(normalized.as_bytes()) {
+            return Ok(pem.contents);
+        }
     }
+    Ok(cert_bytes.to_vec())
 }
 
 /// Verify a client's signature over msg. Accepts ECDSA-P256 and RSA
@@ -658,6 +695,68 @@ mod tests {
             matches!(result, Err(IdentityError::Cert(_))),
             "malformed certificate footer should be rejected"
         );
+    }
+
+    #[test]
+    fn from_pem_selects_leaf_from_indented_first_block() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let indented = generated
+            .cert_pem
+            .replacen(CERTIFICATE_PEM_BEGIN, "  -----BEGIN CERTIFICATE-----", 1)
+            .replacen(CERTIFICATE_PEM_END, "  -----END CERTIFICATE-----", 1);
+        let loaded = ServerIdentity::from_pem(indented.clone(), generated.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, indented);
+        assert_eq!(loaded.cert_der, generated.cert_der);
+        assert_eq!(loaded.cert_signature, generated.cert_signature);
+        assert_eq!(
+            cert_der(loaded.cert_pem.as_bytes()).unwrap(),
+            generated.cert_der
+        );
+        assert_eq!(
+            cert_signature(loaded.cert_pem.as_bytes()).unwrap(),
+            generated.cert_signature
+        );
+
+        let message = b"indented-leaf";
+        let signature = loaded.sign(message).unwrap();
+        verify_cert_signature(loaded.cert_pem.as_bytes(), message, &signature).unwrap();
+    }
+
+    #[test]
+    fn from_pem_preserves_mixed_line_ending_chain() {
+        let first = ServerIdentity::generate("apollo-rs-test-first").unwrap();
+        let second = ServerIdentity::generate("apollo-rs-test-second").unwrap();
+        let third = ServerIdentity::generate("apollo-rs-test-third").unwrap();
+        let second_crlf = second.cert_pem.replace('\n', "\r\n");
+        let third_cr = third.cert_pem.replace('\n', "\r");
+        let chain = format!("{}{}{}", first.cert_pem, second_crlf, third_cr);
+        let loaded = ServerIdentity::from_pem(chain.clone(), first.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, chain);
+        assert!(loaded.cert_pem.contains("\r\n"));
+        assert!(loaded.cert_pem.contains('\r'));
+        assert_eq!(loaded.cert_der, first.cert_der);
+        assert_eq!(loaded.cert_signature, first.cert_signature);
+    }
+
+    #[test]
+    fn from_pem_accepts_leading_whitespace_in_certificate_body() {
+        let first = ServerIdentity::generate("apollo-rs-test-first").unwrap();
+        let second = ServerIdentity::generate("apollo-rs-test-second").unwrap();
+        let mut indented_body = String::new();
+        for line in split_pem_lines(&second.cert_pem) {
+            let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+            if trimmed == CERTIFICATE_PEM_BEGIN || trimmed == CERTIFICATE_PEM_END {
+                indented_body.push_str(line);
+            } else {
+                indented_body.push_str("  ");
+                indented_body.push_str(line);
+            }
+        }
+        let chain = format!("{}{}", first.cert_pem, indented_body);
+        let loaded = ServerIdentity::from_pem(chain.clone(), first.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, chain);
+        assert_eq!(loaded.cert_der, first.cert_der);
+        assert_eq!(loaded.cert_signature, first.cert_signature);
     }
 
     #[test]
