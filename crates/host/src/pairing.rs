@@ -205,7 +205,7 @@ impl PairingState {
                         let now = Instant::now();
                         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                         sessions.retain(|_, session| !session.is_expired(now));
-                        sessions.remove(&unique_id).is_some()
+                        sessions.contains_key(&unique_id)
                     };
                     if duplicate {
                         return PairReply::fail("Out of order call to getservercert");

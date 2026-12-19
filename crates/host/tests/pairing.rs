@@ -177,13 +177,16 @@ fn duplicate_getservercert_is_out_of_order() {
         Some("Out of order call to getservercert")
     );
 
-    // The failed duplicate drops the session, so the ladder cannot continue.
+    // The duplicate is rejected without dropping the live session, so the
+    // original handshake can proceed to clientchallenge.
+    let key = pin_key(&salt, "1234");
+    let encrypted = aes_ecb_encrypt(&key, &random_bytes::<16>().unwrap());
     let mut q = Query::default();
     q.insert("uniqueid", &client.unique_id);
-    q.insert("clientchallenge", "00");
+    q.insert("clientchallenge", &hex::encode_upper(&encrypted));
     let reply = state.handle(&q);
-    assert_eq!(reply.status_code, 400, "{:?}", reply);
-    assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
+    assert_eq!(reply.status_code, 200, "{:?}", reply);
+    assert!(reply.fields.contains_key("challengeresponse"));
 }
 
 #[test]
