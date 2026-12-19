@@ -296,28 +296,16 @@ impl PairingState {
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         // Prune stale entries first so an abandoned session does not occupy a
-        // slot. A concurrent duplicate must be rejected before any eviction,
-        // and at capacity only unstarted GetServerCert sessions may be
-        // displaced; progressed handshakes are preserved and the table stays
+        // slot. A concurrent duplicate must be rejected before capacity
+        // refusal. Never evict a live session to admit a new attempt: keeping
+        // live handshakes preserves their attempts and keeps the table
         // hard-bounded at MAX_PENDING_SESSIONS.
         sessions.retain(|_, session| !session.is_expired(now));
         if sessions.contains_key(unique_id) {
             return PairReply::fail("Out of order call to getservercert");
         }
         if sessions.len() >= MAX_PENDING_SESSIONS {
-            let oldest_unstarted = sessions
-                .iter()
-                .filter(|(_, session)| session.phase == Phase::GetServerCert)
-                .min_by(|(id_a, a), (id_b, b)| {
-                    a.created.cmp(&b.created).then_with(|| id_a.cmp(id_b))
-                })
-                .map(|(id, _)| id.clone());
-            if let Some(oldest_id) = oldest_unstarted {
-                sessions.remove(&oldest_id);
-            }
-            if sessions.len() >= MAX_PENDING_SESSIONS {
-                return PairReply::fail_with(503, "Too many pending pairing sessions");
-            }
+            return PairReply::fail_with(503, "Too many pending pairing sessions");
         }
         sessions.insert(
             unique_id.to_string(),
@@ -517,7 +505,8 @@ mod tests {
         }
 
         // Simulate a concurrent duplicate that passed handle()'s earlier
-        // sequential check: get_server_cert must reject it before evicting.
+        // sequential check: get_server_cert must reject it without replacing
+        // the existing session or falling through to the capacity refusal.
         let query = get_server_cert_query("cap-00", &salt, &cert_hex);
         let reply = state.get_server_cert("cap-00", &query);
         assert_eq!(reply.status_code, 400, "{reply:?}");

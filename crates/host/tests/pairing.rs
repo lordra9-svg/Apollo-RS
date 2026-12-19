@@ -343,7 +343,7 @@ fn rejects_invalid_server_challenge_response_lengths() {
 }
 
 #[test]
-fn bounds_pending_pairing_sessions_evicts_oldest_unstarted() {
+fn bounds_pending_pairing_sessions_refuses_new_admission() {
     let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
     let trusted = Arc::new(TrustedCerts::default());
     let state = PairingState::new("1234", identity, Arc::clone(&trusted));
@@ -362,36 +362,38 @@ fn bounds_pending_pairing_sessions_evicts_oldest_unstarted() {
         );
     }
 
-    // Progress cap-00 so it must not be evicted; oldest unstarted is cap-01.
+    // Progress cap-00 so the full table includes a live progressed handshake.
     let mut q = Query::default();
     q.insert("uniqueid", "cap-00");
     q.insert("clientchallenge", &encrypted_challenge);
     assert_eq!(state.handle(&q).status_code, 200);
 
-    // Table is full: a legitimate new attempt evicts the oldest unstarted
-    // GetServerCert session (cap-01), not progressed sessions.
-    let reply = get_server_cert(&state, "cap-overflow", &salt, &client.cert_pem);
-    assert_eq!(reply.status_code, 200, "{reply:?}");
+    // Table is full: new admissions are refused without evicting any session.
+    for unique_id in ["cap-overflow", "cap-overflow-2"] {
+        let reply = get_server_cert(&state, unique_id, &salt, &client.cert_pem);
+        assert_eq!(reply.status_code, 503, "{unique_id}: {reply:?}");
+        assert_eq!(
+            reply.status_message.as_deref(),
+            Some("Too many pending pairing sessions"),
+            "{unique_id}"
+        );
+    }
 
-    let mut q = Query::default();
-    q.insert("uniqueid", "cap-01");
-    q.insert("clientchallenge", &encrypted_challenge);
-    let reply = state.handle(&q);
-    assert_eq!(reply.status_code, 400, "{reply:?}");
-    assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
+    // Refused attempts were not admitted.
+    for unique_id in ["cap-overflow", "cap-overflow-2"] {
+        let mut q = Query::default();
+        q.insert("uniqueid", unique_id);
+        q.insert("clientchallenge", &encrypted_challenge);
+        let reply = state.handle(&q);
+        assert_eq!(reply.status_code, 400, "{unique_id}: {reply:?}");
+        assert_eq!(
+            reply.status_message.as_deref(),
+            Some("Invalid uniqueid"),
+            "{unique_id}"
+        );
+    }
 
-    // A second admission at capacity evicts the next oldest unstarted
-    // session (cap-02), still leaving progressed cap-00 alone.
-    let reply = get_server_cert(&state, "cap-overflow-2", &salt, &client.cert_pem);
-    assert_eq!(reply.status_code, 200, "{reply:?}");
-    let mut q = Query::default();
-    q.insert("uniqueid", "cap-02");
-    q.insert("clientchallenge", &encrypted_challenge);
-    let reply = state.handle(&q);
-    assert_eq!(reply.status_code, 400, "{reply:?}");
-    assert_eq!(reply.status_message.as_deref(), Some("Invalid uniqueid"));
-
-    // Progressed cap-00 survived both evictions and can continue the ladder.
+    // Progressed cap-00 was preserved and can continue the ladder.
     let mut q = Query::default();
     q.insert("uniqueid", "cap-00");
     q.insert("serverchallengeresp", &hex::encode_upper(&[0u8; 32]));
@@ -399,8 +401,8 @@ fn bounds_pending_pairing_sessions_evicts_oldest_unstarted() {
     assert_eq!(reply.status_code, 200, "{reply:?}");
     assert!(reply.fields.contains_key("pairingsecret"));
 
-    // Newer unstarted sessions and both overflow attempts remain usable.
-    for unique_id in ["cap-63", "cap-overflow", "cap-overflow-2"] {
+    // Existing unstarted sessions were preserved too.
+    for unique_id in ["cap-01", "cap-63"] {
         let mut q = Query::default();
         q.insert("uniqueid", unique_id);
         q.insert("clientchallenge", &encrypted_challenge);
@@ -435,7 +437,7 @@ fn full_progressed_pairing_sessions_refuse_new_admission() {
     }
 
     // Every slot holds a progressed handshake, so admission must refuse
-    // without evicting any live session.
+    // without removing any live session.
     let reply = get_server_cert(&state, "cap-overflow", &salt, &client.cert_pem);
     assert_eq!(reply.status_code, 503, "{reply:?}");
     assert_eq!(
