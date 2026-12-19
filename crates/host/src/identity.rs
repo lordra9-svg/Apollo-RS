@@ -141,10 +141,31 @@ impl ServerIdentity {
     }
 }
 
+/// Validate one CERTIFICATE PEM block: decode its base64 and parse the X.509
+/// DER content.
+fn validate_certificate_pem_block(block: &str) -> Result<(), IdentityError> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(block.as_bytes())
+        .map_err(|e| IdentityError::Cert(format!("invalid certificate PEM block: {e}")))?;
+    if pem.label != "CERTIFICATE" {
+        return Err(IdentityError::Cert(format!(
+            "unexpected PEM block label {:?}",
+            pem.label
+        )));
+    }
+    let (rest, _) = x509_parser::certificate::X509Certificate::from_der(&pem.contents)
+        .map_err(|e| IdentityError::Cert(format!("invalid certificate DER: {e}")))?;
+    if !rest.is_empty() {
+        return Err(IdentityError::Cert(
+            "trailing data after certificate DER".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Keep only CERTIFICATE PEM blocks so cert_pem cannot retain appended
 /// private-key or other non-certificate blocks. Lines outside CERTIFICATE
 /// blocks (comments, extra blocks) are discarded; malformed certificate blocks
-/// are rejected.
+/// are rejected before being appended.
 fn certificate_pem_blocks_only(cert_pem: &str) -> Result<String, IdentityError> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
@@ -169,6 +190,7 @@ fn certificate_pem_blocks_only(cert_pem: &str) -> Result<String, IdentityError> 
                 ));
             };
             block.push_str(line);
+            validate_certificate_pem_block(&block)?;
             saw_certificate = true;
             out.push_str(&block);
         } else if let Some(block) = current.as_mut() {
@@ -544,6 +566,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(ServerIdentity::from_pem(generated.key_pem.clone(), generated.key_pem).is_err());
+    }
+
+    #[test]
+    fn from_pem_preserves_valid_certificate_chain() {
+        let first = ServerIdentity::generate("apollo-rs-test-first").unwrap();
+        let second = ServerIdentity::generate("apollo-rs-test-second").unwrap();
+        let chain = format!("{}{}", first.cert_pem, second.cert_pem);
+        let loaded = ServerIdentity::from_pem(chain.clone(), first.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, chain);
+        assert_eq!(loaded.cert_der, first.cert_der);
+        assert_eq!(loaded.cert_signature, first.cert_signature);
+
+        let message = b"chain-signature";
+        let signature = loaded.sign(message).unwrap();
+        verify_cert_signature(loaded.cert_pem.as_bytes(), message, &signature).unwrap();
+    }
+
+    #[test]
+    fn from_pem_rejects_malformed_certificate_blocks_in_chain() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        for bad_body in ["not-base64!", "bm90LWEtY2VydA=="] {
+            let malformed = format!(
+                "{}-----BEGIN CERTIFICATE-----\n{bad_body}\n-----END CERTIFICATE-----\n",
+                generated.cert_pem
+            );
+            let result = ServerIdentity::from_pem(malformed, generated.key_pem.clone());
+            assert!(
+                matches!(result, Err(IdentityError::Cert(_))),
+                "bad certificate body {bad_body:?} should be rejected"
+            );
+        }
     }
 
     #[test]
