@@ -29,12 +29,23 @@ pub enum IdentityError {
 
 /// A host identity: the PEM cert/key pair, the cert's DER, and the X.509
 /// signatureValue bytes that feed the pairing hash chain.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerIdentity {
     pub cert_pem: String,
     pub key_pem: String,
     pub cert_der: Vec<u8>,
     pub cert_signature: Vec<u8>,
+}
+
+impl std::fmt::Debug for ServerIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerIdentity")
+            .field("cert_pem", &self.cert_pem)
+            .field("key_pem", &"<redacted>")
+            .field("cert_der", &self.cert_der)
+            .field("cert_signature", &self.cert_signature)
+            .finish()
+    }
 }
 
 impl ServerIdentity {
@@ -63,6 +74,7 @@ impl ServerIdentity {
 
     /// Build an identity from an existing PEM cert/key pair.
     pub fn from_pem(cert_pem: String, key_pem: String) -> Result<Self, IdentityError> {
+        let cert_pem = certificate_pem_blocks_only(&cert_pem)?;
         let der = cert_der(cert_pem.as_bytes())?;
         let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der)
             .map_err(|e| IdentityError::Cert(e.to_string()))?;
@@ -120,6 +132,12 @@ impl ServerIdentity {
         Self::from_pem(cert_pem, key_pem)
     }
 
+    /// Parser-friendly PEM copy (LF endings, plain delimiters, normalized body
+    /// whitespace) for consumers such as rustls that require unindented markers.
+    pub(crate) fn normalized_cert_pem(&self) -> String {
+        normalize_pem_for_parser(&self.cert_pem)
+    }
+
     /// ECDSA-P256/SHA-256, DER-encoded - the form Sunshine/OpenSSL verifies.
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, IdentityError> {
         let key = SigningKey::from_pkcs8_pem(&self.key_pem)
@@ -127,6 +145,136 @@ impl ServerIdentity {
         let sig: Signature = key.sign(msg);
         Ok(sig.to_der().as_bytes().to_vec())
     }
+}
+
+const CERTIFICATE_PEM_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const CERTIFICATE_PEM_END: &str = "-----END CERTIFICATE-----";
+
+/// Split PEM text on CR, LF, or CRLF boundaries while retaining each line's
+/// original terminator bytes.
+fn split_pem_lines(input: &str) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                lines.push(&input[start..i]);
+                start = i;
+            }
+            b'\n' => {
+                i += 1;
+                lines.push(&input[start..i]);
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < input.len() {
+        lines.push(&input[start..]);
+    }
+    lines
+}
+
+/// Build a parser copy with LF line endings, plain CERTIFICATE delimiters,
+/// and ASCII whitespace removed from body lines. The TLS PEM reader ignores
+/// ASCII whitespace inside base64 body lines but requires unindented markers.
+fn normalize_pem_for_parser(pem: &str) -> String {
+    let mut normalized = String::with_capacity(pem.len());
+    for line in split_pem_lines(pem) {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let had_eol = content.len() != line.len();
+        let trimmed = content.trim();
+        if trimmed == CERTIFICATE_PEM_BEGIN || trimmed == CERTIFICATE_PEM_END {
+            normalized.push_str(trimmed);
+        } else if trimmed.starts_with("-----BEGIN ") || trimmed.starts_with("-----END ") {
+            normalized.push_str(trimmed);
+        } else {
+            normalized.extend(content.chars().filter(|ch| !ch.is_ascii_whitespace()));
+        }
+        if had_eol {
+            normalized.push('\n');
+        }
+    }
+    normalized
+}
+
+/// Validate one CERTIFICATE PEM block: reject trailing framing/data, decode
+/// base64, and parse the X.509 DER content.
+fn validate_certificate_pem_block(block: &str) -> Result<(), IdentityError> {
+    let normalized = normalize_pem_for_parser(block);
+    let (rest, pem) = x509_parser::pem::parse_x509_pem(normalized.as_bytes())
+        .map_err(|e| IdentityError::Cert(format!("invalid certificate PEM block: {e}")))?;
+    if !rest.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Err(IdentityError::Cert(
+            "trailing data after certificate PEM block".to_string(),
+        ));
+    }
+    if pem.label != "CERTIFICATE" {
+        return Err(IdentityError::Cert(format!(
+            "unexpected PEM block label {:?}",
+            pem.label
+        )));
+    }
+    let (rest, _) = x509_parser::certificate::X509Certificate::from_der(&pem.contents)
+        .map_err(|e| IdentityError::Cert(format!("invalid certificate DER: {e}")))?;
+    if !rest.is_empty() {
+        return Err(IdentityError::Cert(
+            "trailing data after certificate DER".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Keep only CERTIFICATE PEM blocks so cert_pem cannot retain appended
+/// private-key or other non-certificate blocks. Lines outside CERTIFICATE
+/// blocks (comments, extra blocks) are discarded; malformed certificate blocks
+/// are rejected before being appended.
+fn certificate_pem_blocks_only(cert_pem: &str) -> Result<String, IdentityError> {
+    let mut out = String::with_capacity(cert_pem.len());
+    let mut current: Option<String> = None;
+    let mut saw_certificate = false;
+
+    for line in split_pem_lines(cert_pem) {
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+        if trimmed == CERTIFICATE_PEM_BEGIN {
+            if current.is_some() {
+                return Err(IdentityError::Cert(
+                    "nested CERTIFICATE PEM block".to_string(),
+                ));
+            }
+            current = Some(line.to_string());
+        } else if trimmed == CERTIFICATE_PEM_END {
+            let Some(mut block) = current.take() else {
+                return Err(IdentityError::Cert(
+                    "unexpected END CERTIFICATE line".to_string(),
+                ));
+            };
+            block.push_str(line);
+            validate_certificate_pem_block(&block)?;
+            saw_certificate = true;
+            out.push_str(&block);
+        } else if let Some(block) = current.as_mut() {
+            block.push_str(line);
+        }
+    }
+
+    if current.is_some() {
+        return Err(IdentityError::Cert(
+            "unterminated CERTIFICATE PEM block".to_string(),
+        ));
+    }
+    if !saw_certificate {
+        return Err(IdentityError::Cert(
+            "certificate PEM contains no CERTIFICATE block".to_string(),
+        ));
+    }
+    Ok(out)
 }
 
 fn write_new(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
@@ -382,10 +530,13 @@ pub fn cert_signature(cert_bytes: &[u8]) -> Result<Vec<u8>, IdentityError> {
 
 /// PEM -> DER (or pass DER through).
 pub fn cert_der(cert_bytes: &[u8]) -> Result<Vec<u8>, IdentityError> {
-    match x509_parser::pem::parse_x509_pem(cert_bytes) {
-        Ok((_, pem)) => Ok(pem.contents),
-        Err(_) => Ok(cert_bytes.to_vec()),
+    if let Ok(text) = std::str::from_utf8(cert_bytes) {
+        let normalized = normalize_pem_for_parser(text);
+        if let Ok((_, pem)) = x509_parser::pem::parse_x509_pem(normalized.as_bytes()) {
+            return Ok(pem.contents);
+        }
     }
+    Ok(cert_bytes.to_vec())
 }
 
 /// Verify a client's signature over msg. Accepts ECDSA-P256 and RSA
@@ -434,6 +585,191 @@ pub fn verify_cert_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_private_key() {
+        let identity = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let debug = format!("{identity:?}");
+        assert!(debug.contains("ServerIdentity"));
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&identity.key_pem));
+        assert!(!debug.contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn from_pem_keeps_certificate_only_and_redacts_stored_key() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let loaded =
+            ServerIdentity::from_pem(generated.cert_pem.clone(), generated.key_pem.clone())
+                .unwrap();
+        assert_eq!(loaded.cert_pem, generated.cert_pem);
+        assert_eq!(loaded.key_pem, generated.key_pem);
+        assert_eq!(loaded.cert_der, generated.cert_der);
+        assert_eq!(loaded.cert_signature, generated.cert_signature);
+        let debug = format!("{loaded:?}");
+        assert!(!debug.contains(&generated.key_pem));
+        assert!(!debug.contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn from_pem_strips_private_key_blocks_from_cert_pem() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let mixed_cert_pem = format!("{}{}", generated.cert_pem, generated.key_pem);
+
+        let loaded =
+            ServerIdentity::from_pem(mixed_cert_pem.clone(), generated.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, generated.cert_pem);
+        assert_eq!(loaded.key_pem, generated.key_pem);
+        assert!(!loaded.cert_pem.contains("PRIVATE KEY"));
+        let debug = format!("{loaded:?}");
+        assert!(!debug.contains(&generated.key_pem));
+        assert!(!debug.contains("PRIVATE KEY"));
+
+        let dir = temp_identity_dir("mixed-cert-pem");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cert.pem"), &mixed_cert_pem).unwrap();
+        std::fs::write(dir.join("key.pem"), &generated.key_pem).unwrap();
+        let loaded = ServerIdentity::load_or_generate(&dir, "host").unwrap();
+        assert_eq!(loaded.cert_pem, generated.cert_pem);
+        assert!(!loaded.cert_pem.contains("PRIVATE KEY"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(ServerIdentity::from_pem(generated.key_pem.clone(), generated.key_pem).is_err());
+    }
+
+    #[test]
+    fn from_pem_preserves_valid_certificate_chain() {
+        let first = ServerIdentity::generate("apollo-rs-test-first").unwrap();
+        let second = ServerIdentity::generate("apollo-rs-test-second").unwrap();
+        let chain = format!("{}{}", first.cert_pem, second.cert_pem);
+        let loaded = ServerIdentity::from_pem(chain.clone(), first.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, chain);
+        assert_eq!(loaded.cert_der, first.cert_der);
+        assert_eq!(loaded.cert_signature, first.cert_signature);
+
+        let message = b"chain-signature";
+        let signature = loaded.sign(message).unwrap();
+        verify_cert_signature(loaded.cert_pem.as_bytes(), message, &signature).unwrap();
+    }
+
+    #[test]
+    fn from_pem_rejects_malformed_certificate_blocks_in_chain() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        for bad_body in ["not-base64!", "bm90LWEtY2VydA=="] {
+            let malformed = format!(
+                "{}-----BEGIN CERTIFICATE-----\n{bad_body}\n-----END CERTIFICATE-----\n",
+                generated.cert_pem
+            );
+            let result = ServerIdentity::from_pem(malformed, generated.key_pem.clone());
+            assert!(
+                matches!(result, Err(IdentityError::Cert(_))),
+                "bad certificate body {bad_body:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn from_pem_preserves_raw_indented_certificate_block() {
+        let first = ServerIdentity::generate("apollo-rs-test-first").unwrap();
+        let second = ServerIdentity::generate("apollo-rs-test-second").unwrap();
+        let indented_second = second
+            .cert_pem
+            .replacen(CERTIFICATE_PEM_BEGIN, "  -----BEGIN CERTIFICATE-----", 1)
+            .replacen(CERTIFICATE_PEM_END, "  -----END CERTIFICATE-----", 1);
+        let chain = format!("{}{}", first.cert_pem, indented_second);
+        let loaded = ServerIdentity::from_pem(chain.clone(), first.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, chain);
+        assert!(loaded.cert_pem.contains("  -----BEGIN CERTIFICATE-----"));
+        assert_eq!(loaded.cert_der, first.cert_der);
+        assert_eq!(loaded.cert_signature, first.cert_signature);
+    }
+
+    #[test]
+    fn from_pem_rejects_malformed_certificate_footer_and_trailing_pem() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let cert_prefix = generated
+            .cert_pem
+            .split(CERTIFICATE_PEM_END)
+            .next()
+            .unwrap();
+        let malformed = format!(
+            "{cert_prefix}{CERTIFICATE_PEM_END}suffix\n{}\n{CERTIFICATE_PEM_END}\n",
+            generated.key_pem
+        );
+        let result = ServerIdentity::from_pem(malformed, generated.key_pem.clone());
+        assert!(
+            matches!(result, Err(IdentityError::Cert(_))),
+            "malformed certificate footer should be rejected"
+        );
+    }
+
+    #[test]
+    fn from_pem_selects_leaf_from_indented_first_block() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let indented = generated
+            .cert_pem
+            .replacen(CERTIFICATE_PEM_BEGIN, "  -----BEGIN CERTIFICATE-----", 1)
+            .replacen(CERTIFICATE_PEM_END, "  -----END CERTIFICATE-----", 1);
+        let loaded = ServerIdentity::from_pem(indented.clone(), generated.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, indented);
+        assert_eq!(loaded.cert_der, generated.cert_der);
+        assert_eq!(loaded.cert_signature, generated.cert_signature);
+        assert_eq!(
+            cert_der(loaded.cert_pem.as_bytes()).unwrap(),
+            generated.cert_der
+        );
+        assert_eq!(
+            cert_signature(loaded.cert_pem.as_bytes()).unwrap(),
+            generated.cert_signature
+        );
+
+        let message = b"indented-leaf";
+        let signature = loaded.sign(message).unwrap();
+        verify_cert_signature(loaded.cert_pem.as_bytes(), message, &signature).unwrap();
+    }
+
+    #[test]
+    fn from_pem_preserves_mixed_line_ending_chain() {
+        let first = ServerIdentity::generate("apollo-rs-test-first").unwrap();
+        let second = ServerIdentity::generate("apollo-rs-test-second").unwrap();
+        let third = ServerIdentity::generate("apollo-rs-test-third").unwrap();
+        let to_lf = |pem: &str| pem.replace("\r\n", "\n").replace('\r', "\n");
+        let first_lf = to_lf(&first.cert_pem);
+        let second_lf = to_lf(&second.cert_pem);
+        let third_lf = to_lf(&third.cert_pem);
+        let second_crlf = second_lf.replace('\n', "\r\n");
+        let third_cr = third_lf.replace('\n', "\r");
+        let chain = format!("{first_lf}{second_crlf}{third_cr}");
+        let loaded = ServerIdentity::from_pem(chain.clone(), first.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, chain);
+        assert!(loaded.cert_pem.contains("-----BEGIN CERTIFICATE-----\n"));
+        assert!(loaded.cert_pem.contains("\r\n"));
+        assert!(loaded.cert_pem.contains('\r'));
+        assert!(!loaded.cert_pem.contains("\r\r\n"));
+        assert_eq!(loaded.cert_der, first.cert_der);
+        assert_eq!(loaded.cert_signature, first.cert_signature);
+    }
+
+    #[test]
+    fn from_pem_accepts_leading_whitespace_in_certificate_body() {
+        let first = ServerIdentity::generate("apollo-rs-test-first").unwrap();
+        let second = ServerIdentity::generate("apollo-rs-test-second").unwrap();
+        let mut indented_body = String::new();
+        for line in split_pem_lines(&second.cert_pem) {
+            let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+            if trimmed == CERTIFICATE_PEM_BEGIN || trimmed == CERTIFICATE_PEM_END {
+                indented_body.push_str(line);
+            } else {
+                indented_body.push_str("  ");
+                indented_body.push_str(line);
+            }
+        }
+        let chain = format!("{}{}", first.cert_pem, indented_body);
+        let loaded = ServerIdentity::from_pem(chain.clone(), first.key_pem.clone()).unwrap();
+        assert_eq!(loaded.cert_pem, chain);
+        assert_eq!(loaded.cert_der, first.cert_der);
+        assert_eq!(loaded.cert_signature, first.cert_signature);
+    }
 
     #[test]
     fn generated_identity_signs_and_verifies() {

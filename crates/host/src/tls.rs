@@ -21,7 +21,8 @@ pub fn server_config(
     trusted: Arc<TrustedCerts>,
 ) -> Result<Arc<ServerConfig>, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let certs = CertificateDer::pem_slice_iter(identity.cert_pem.as_bytes())
+    let normalized_cert_pem = identity.normalized_cert_pem();
+    let certs = CertificateDer::pem_slice_iter(normalized_cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("host cert: {e}"))?;
     let key = PrivateKeyDer::from_pem_slice(identity.key_pem.as_bytes())
@@ -112,5 +113,39 @@ impl ClientCertVerifier for TrustedClientVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.schemes.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::ServerIdentity;
+
+    #[test]
+    fn server_config_accepts_indented_identity_and_uses_leaf() {
+        let generated = ServerIdentity::generate("apollo-rs-test").unwrap();
+        let indented = generated
+            .cert_pem
+            .replacen(
+                "-----BEGIN CERTIFICATE-----",
+                "  -----BEGIN CERTIFICATE-----",
+                1,
+            )
+            .replacen(
+                "-----END CERTIFICATE-----",
+                "  -----END CERTIFICATE-----",
+                1,
+            );
+        let identity =
+            ServerIdentity::from_pem(indented.clone(), generated.key_pem.clone()).unwrap();
+        assert_eq!(identity.cert_pem, indented);
+
+        let _config = server_config(&identity, Arc::new(TrustedCerts::default())).unwrap();
+        let normalized = identity.normalized_cert_pem();
+        let certs = CertificateDer::pem_slice_iter(normalized.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].as_ref(), identity.cert_der.as_slice());
     }
 }
